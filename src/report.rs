@@ -17,7 +17,7 @@ fn state(state: State) -> &'static str {
     }
 }
 
-pub fn report(dishes: &[Dish], picked: &str, at: Timestamp) -> Value {
+pub fn report(dishes: &[Dish], (picked, gpu): (&str, &str), at: Timestamp) -> Value {
     let accounts: Vec<Value> = dishes
         .iter()
         .map(|dish| {
@@ -41,6 +41,9 @@ pub fn report(dishes: &[Dish], picked: &str, at: Timestamp) -> Value {
             }
             if account.tool == Tool::Colab {
                 row["picked"] = json!(account.name == picked);
+                if account.name == picked {
+                    row["gpu"] = json!(gpu);
+                }
             }
             row
         })
@@ -57,7 +60,7 @@ mod tests {
     fn a_report_has_every_account_and_no_email() {
         let now = Timestamp::now();
         let status = load("rush", now).unwrap_or_else(|err| unreachable!("{err}"));
-        let said = report(&rank(&status), "lab", now);
+        let said = report(&rank(&status), ("lab", "T4"), now);
         let rows = said["accounts"].as_array().map_or(0, Vec::len);
         assert_eq!(rows, status.accounts.len());
         assert!(!said.to_string().contains('@'));

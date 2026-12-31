@@ -44,6 +44,8 @@ pub struct Plate {
     pub hurry: bool,
     pub score: f64,
     pub empty_in: Option<i64>,
+    pub pace: Option<f64>,
+    pub pool: String,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,8 @@ fn plate(news: &News, account: &Account, pool: &Pool, now: Timestamp) -> Option<
         hurry,
         score: waste.unwrap_or(left / 2.0) * near(until) * (1.0 + 0.2 * luck),
         empty_in,
+        pace: known.then_some(pace),
+        pool: pool.name.clone(),
     })
 }
 
@@ -178,7 +182,7 @@ fn why(account: &Account, state: State, plate: Option<&Plate>) -> String {
     }
     let Some(plate) = plate.filter(|_| account.signed_in) else {
         return match state {
-            State::Out => "signed out; Enter signs in, Delete hides it".into(),
+            State::Out => "signed out".into(),
             State::Reading => "asking for its quota".into(),
             _ => account.trouble.clone().unwrap_or_else(|| "no number yet".into()),
         };

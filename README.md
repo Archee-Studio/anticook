@@ -22,19 +22,20 @@ Agents have no screen, so they get `cook status --json`, and `cook --skill` teac
 
 | Key | Does |
 | --- | --- |
+| 1, 2 | do what the top of the page says |
 | type | search |
 | Up, Down | choose an account |
 | Left, Right | choose a tool |
-| Shift+Tab | auto or yolo, remembered |
+| Shift+Tab | auto or yolo, and on the `colab` tab the GPU; remembered |
 | Enter | cook |
 | Delete | hide an account that is signed out, stop a Colab machine |
 | Esc | clear the search, then quit |
 
 **Yolo starts the tool with its permission checks off.** `cook` begins in auto and changes only when you do.
 
-In the bar, full gray is used, open circles go at your present pace, and red or white is wasted. The line is now, and it moves right.
+In the bar, full gray is used, thin dots go at your present pace, and red or white is wasted. The line is now, and it moves right. Under each tool are its next seven days, with a dot where an account resets.
 
-With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed there is a `colab` tab too: the units left and what is on. Enter picks the account your agents use, and they run `cook colab run --gpu T4 train.py`.
+With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed there is a `colab` tab too: the units left and what is on. Enter picks the account your agents use and Shift+Tab the GPU, and they run `cook colab run train.py`.
 
 [How it decides what goes first](docs/order.md) · [How it reads your quota](docs/reading.md) · [More than one account](docs/accounts.md)
 

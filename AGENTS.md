@@ -19,6 +19,7 @@ We build the agents that build the machines that build the world, so that more p
 | `answers` | a real answer of each tool with the numbers changed, named by version |
 | `src/burn.rs` | what goes first, and why |
 | `src/screen/mod.rs` | keys, mouse and the loop |
+| `src/screen/advice.rs` | what the page tells you to do: the orders on top and the notes on the chosen account |
 | `src/screen/page.rs` | the page |
 | `src/screen/theme.rs` | asks the terminal if it is light or dark |
 | `src/screen/shade.rs` | the colors, their light twins, and fewer colors for older terminals |

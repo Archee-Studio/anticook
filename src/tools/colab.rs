@@ -103,6 +103,17 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
     Ok(Quota::default())
 }
 
+pub fn on(words: &[String], gpu: &str) -> Vec<String> {
+    let mut words = words.to_vec();
+    let rents = matches!(words.first().map(String::as_str), Some("run" | "new"));
+    let own = words.iter().skip(1).take_while(|word| !word.ends_with(".py"));
+    let said = own.into_iter().any(|word| ["--gpu", "--tpu", "--help", "-h"].iter().any(|flag| word.starts_with(flag)));
+    if rents && !said {
+        words.splice(1..1, ["--gpu".into(), gpu.into()]);
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +157,20 @@ mod tests {
     fn an_email_is_found_in_its_own_line() {
         assert_eq!(email("Auth provider: adc\nEmail:         chef@example.com\n"), Some("chef@example.com".into()));
         assert_eq!(email("Email: <none>"), None);
+    }
+
+    #[test]
+    fn the_picked_gpu_goes_in_unless_the_agent_named_one() {
+        let said = |line: &str| {
+            let words: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            on(&words, "L4").join(" ")
+        };
+        assert_eq!(said("run train.py --gpu 1"), "run --gpu L4 train.py --gpu 1");
+        assert_eq!(said("new -s work"), "new --gpu L4 -s work");
+        for kept in
+            ["run --gpu=T4 train.py", "new -s work --tpu V6E1", "exec -s work -f step.py", "usage", "run --help"]
+        {
+            assert_eq!(said(kept), kept);
+        }
     }
 }

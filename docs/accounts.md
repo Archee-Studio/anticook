@@ -26,8 +26,10 @@ The `colab` tab is there when the Colab CLI is installed. It is not part of `all
 Colab is for your agents, so there is nothing to start here. Enter picks the account they use and copies a line you can paste to one. From then on `cook colab` is the Colab CLI on that account, with every command it has:
 
 ```sh
-cook colab run --gpu T4 train.py
+cook colab run train.py
 ```
+
+`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself.
 
 `cook --skill` is the page an agent reads first. It tells the agent to stop what it started, and to stop and ask when the units are gone. Delete, twice, stops a machine that was left on. `cook` can't see if a machine is busy, so it only says what is on.
 

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+pub const GPUS: [&str; 5] = ["T4", "L4", "G4", "A100", "H100"];
 pub const WEEK: i64 = 7 * 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

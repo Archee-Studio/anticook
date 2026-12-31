@@ -25,7 +25,7 @@ cook name claude|codex|agy|colab OLD NEW
 Lists your Claude Code, Codex and Antigravity accounts and starts the one you pick.
 
 status --json every account, for a program or an agent to read
-colab         run the Colab CLI on the account you picked
+colab         run the Colab CLI on the account and the GPU you picked
 doctor        check the tools, the accounts and what gets in their way
 name          call an account something else in the list
 --scene NAME  made-up accounts: rush, storm, last-call, closed, morning, smoke; F3 shows the next
@@ -155,7 +155,7 @@ fn status(store: &Store) -> Result<ExitCode, String> {
         view.update(reader.take());
     }
     keep(store, &store.picks(), Some(&view.status));
-    println!("{}", report(&view.all, &picks.colab, view.status.at));
+    println!("{}", report(&view.all, (&picks.colab, &picks.gpu), view.status.at));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -170,7 +170,7 @@ fn lab(store: &Store, words: &[String]) -> Result<ExitCode, String> {
         forget(&mut status, home.tool, &home.name);
         store.keep_status(&status).map_err(told)?;
     }
-    begin(home.start(picks.mode, words).map_err(told)?)
+    begin(home.start(picks.mode, &colab::on(words, &picks.gpu)).map_err(told)?)
 }
 
 fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
@@ -178,7 +178,7 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
     if let Some(scene) = &asked.scene {
         let mut view = View::demo(scene)?;
         (view.mode, view.font) = (picks.mode, Font::here());
-        run(&mut view, None, &|_| ()).map_err(told)?;
+        run(&mut view, None, &|_, _| ()).map_err(told)?;
         picks.mode = view.mode;
         keep(store, &picks, None);
         return Ok(ExitCode::SUCCESS);
@@ -189,10 +189,11 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         let mut view = View::new(status, picks.mode);
         (view.font, view.waiting, view.said) = (Font::here(), reader.left() > 0, said.take());
         view.picked.clone_from(&picks.colab);
+        view.gpu.clone_from(&picks.gpu);
         view.filter = tab.take();
         view.sift();
-        let end = run(&mut view, Some(&mut reader), &|name| {
-            keep(store, &Picks { colab: name.into(), ..store.picks() }, None);
+        let end = run(&mut view, Some(&mut reader), &|name, gpu| {
+            keep(store, &Picks { colab: name.into(), gpu: gpu.into(), ..store.picks() }, None);
         })
         .map_err(told)?;
         drop(reader);
