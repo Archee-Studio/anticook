@@ -491,7 +491,8 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
 fn foot(pen: &mut Pen, area: Rect, view: &View) {
     let y = area.y;
     let lab = view.filter == Some(Tool::Colab);
-    let modes = area.right().saturating_sub(23);
+    let wide = area.width >= pen.rich(90, 100);
+    let modes = area.right().saturating_sub(if wide { 36 } else { 23 });
     let mut at = area.x + 2;
     if let Some(said) = &view.said {
         let end = pen.bold(at, y, &fit(said, area.width.saturating_sub(4) as usize), LIGHT);
@@ -525,8 +526,16 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
     }
     let at = pen.put(modes, y, "Shift+Tab", BONE) + 1;
     if lab {
-        let next = GPUS.iter().position(|gpu| gpu.name == view.gpu).map_or(0, |at| (at + 1) % GPUS.len());
-        pen.tab(at, y, &view.gpu, Some((GROUND, AMBER)), Hit::Gpu(next));
+        let on = GPUS.iter().position(|gpu| gpu.name == view.gpu).unwrap_or(0);
+        if wide {
+            GPUS.iter().enumerate().fold(at, |at, (spot, gpu)| {
+                pen.tab(at, y, gpu.name, (spot == on).then_some((GROUND, AMBER)), Hit::Gpu(spot))
+            });
+        } else {
+            let next = (on + 1) % GPUS.len();
+            pen.tab(at, y, GPUS[on].name, Some((GROUND, AMBER)), Hit::Gpu(next));
+            pen.tab(at + 6, y, GPUS[next].name, None, Hit::Gpu(next));
+        }
         return;
     }
     let auto = (view.mode == Mode::Auto).then_some((GROUND, BONE));
@@ -735,6 +744,25 @@ mod tests {
             let keys = before.len() - 3..before.len() - 1;
             after[keys.clone()].copy_from_slice(&before[keys]);
             assert_eq!(before, after, "{scene} {size:?} with a message");
+        }
+    }
+
+    #[test]
+    fn every_gpu_is_a_click_away_and_none_moves() {
+        let mut view = view("rush");
+        view.filter = Some(Tool::Colab);
+        view.sift();
+        let mut shown = |size: (u16, u16), gpu: usize| {
+            view.gpu = GPUS[gpu].name.into();
+            let hits = draw(&mut sheet(size.0, size.1), &view);
+            hits.into_iter().filter(|(_, hit)| matches!(hit, Hit::Gpu(_))).map(|hit| hit.0).collect::<Vec<_>>()
+        };
+        let first = shown((140, 42), 0);
+        assert_eq!(first.len(), GPUS.len());
+        for gpu in 0..GPUS.len() {
+            assert_eq!(shown((140, 42), gpu), first);
+            let small = shown((80, 24), gpu);
+            assert!(small.len() == 2 && small[0].right() <= small[1].x && small[1].right() <= 80, "{small:?}");
         }
     }
 
