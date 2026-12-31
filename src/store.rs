@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     quota::{GPUS, Status, Tool},
+    runs::Start,
     tools::Mode,
 };
 
@@ -63,6 +64,18 @@ impl Store {
         self.load("status.json").filter(|status: &Status| status.version == 1)
     }
 
+    pub fn starts(&self) -> Vec<Start> {
+        let file = self.folder.as_ref().and_then(|folder| fs::read_to_string(folder.join("starts.jsonl")).ok());
+        file.unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    pub fn note_start(&self, start: &Start) -> io::Result<()> {
+        let Some(folder) = &self.folder else { return Ok(()) };
+        fs::create_dir_all(folder)?;
+        let mut file = secret().create(true).append(true).open(folder.join("starts.jsonl"))?;
+        file.write_all(format!("{}\n", serde_json::to_string(start)?).as_bytes())
+    }
+
     pub fn keep_picks(&self, picks: &Picks) -> io::Result<()> {
         self.save("picks.json", picks)
     }
@@ -112,6 +125,11 @@ mod tests {
         assert_eq!(store.picks(), picks);
         fs::write(folder.join("picks.json"), "{")?;
         assert_eq!(store.picks(), Picks::default());
+        let start = |home: Option<&str>| Start { at: jiff::Timestamp::UNIX_EPOCH, home: home.map(Into::into) };
+        for home in [None, Some("/w")] {
+            store.note_start(&start(home))?;
+        }
+        assert_eq!(store.starts(), [start(None), start(Some("/w"))]);
         fs::remove_dir_all(folder)
     }
 }

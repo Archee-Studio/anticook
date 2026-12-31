@@ -362,7 +362,8 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
             _ => pen.dots(bar, plate, dish.account.reading),
         }
         if thick > 1 {
-            let who = [dish.account.plan.clone(), dish.account.email.as_deref().map(masked)];
+            let hide = pen.rich('•', '*');
+            let who = [dish.account.plan.clone(), dish.account.email.as_deref().map(|email| masked(email, hide))];
             let who = who.into_iter().flatten().collect::<Vec<_>>().join("  ");
             pen.put(columns.name + 7, y + 1, &fit(&who, columns.long + 8), ASH);
             let ends = plate.map(|plate| plate.minutes).or(units.and_then(Units::lasts).filter(|at| *at < WEEK));
@@ -447,12 +448,12 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     let (account, now) = (&dish.account, view.status.at);
     let columns = Columns::of(area, view);
     let end = pen.bold(columns.name, area.y, &dish.name(), LIGHT);
-    let end = pen.put(end + 2, area.y, &fit(&heading(dish), area.right().saturating_sub(end + 4) as usize), BONE);
+    let end = pen.put(end + 2, area.y, &fit(&heading(view, dish), area.right().saturating_sub(end + 4) as usize), BONE);
     let read =
         if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
     let plan = account.plan.clone().or_else(|| twin(view, account, Tool::Agy)?.plan.clone());
     let facts = [
-        account.email.as_deref().map(masked).filter(|_| thin),
+        account.email.as_deref().map(|email| masked(email, pen.rich('•', '*'))).filter(|_| thin),
         plan.filter(|_| thin || account.tool == Tool::Colab),
         account.login_until.filter(|_| account.signed_in).map(|at| format!("login {} left", span(minutes(now, at)))),
         Some(read),
@@ -466,26 +467,20 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
         pen.put(start, area.y, &fact, if part == 0 && account.trouble.is_some() { CRIMSON } else { ASH });
         at = start.saturating_sub(3);
     }
-    let notes = notes(view, dish);
-    let seen = area.height.saturating_sub(1) as usize;
-    let picked = notes.iter().position(|note| note.gpu.is_some_and(|(_, picked)| picked)).unwrap_or(0);
-    for (y, note) in (area.y + 1..area.bottom()).zip(notes.iter().skip((picked + 1).saturating_sub(seen))) {
-        let name = columns.bar.x.saturating_sub(columns.name + 1) as usize;
-        match note.gpu {
-            Some((_, true)) => pen.bold(columns.name, y, &note.name, AMBER),
-            _ => pen.put(columns.name, y, &fit(&note.name, name), STONE),
-        };
-        if let Some((at, _)) = note.gpu {
-            pen.hits.push((Rect { y, height: 1, ..area }, Hit::Gpu(at)));
-        }
+    for (y, note) in (area.y + 1..area.bottom()).zip(notes(view, dish)) {
+        let end = if note.kind.is_empty() { columns.bar.x } else { columns.note };
+        pen.put(columns.name, y, &fit(&note.name, end.saturating_sub(columns.name + 1) as usize), STONE);
+        pen.put(columns.note, y, &fit(&note.kind, 7), STONE);
         let mut x = columns.bar.x;
         if let Some(bar) = &note.bar {
             let (full, bare) = pen.rich(("●", "·"), ("#", "."));
-            let width = columns.bar.width.saturating_sub(note.gpu.is_some().into());
+            let width = columns.bar.width.saturating_sub(bar.open.into());
             let on = share(bar.share, width).max(u16::from(bar.share > 0.0));
             for at in 0..width {
                 let dot = if bar.alive { pen.pop(at, y, full) } else { full };
-                pen.put(x + at, y, if at < on { dot } else { bare }, if at < on { bar.color } else { FAINT });
+                if at < on || !bar.open {
+                    pen.put(x + at, y, if at < on { dot } else { bare }, if at < on { bar.color } else { FAINT });
+                }
             }
             x = columns.bar.right() + 2;
         }
@@ -764,7 +759,7 @@ mod tests {
             let mut buf = sheet(wide, high);
             draw(&mut buf, &view("rush"));
             let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
-            assert!(text.contains("@ex…") && !text.contains("example"));
+            assert!(text.contains("@ex**") && !text.contains("example"));
         }
     }
 

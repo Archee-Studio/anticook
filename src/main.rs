@@ -9,6 +9,7 @@ use anticook::{
     quota::{Account, Status, Tool},
     reader::Reader,
     report::report,
+    runs::Start,
     screen::{End, View, font::Font, run},
     shell::find,
     store::{Picks, Store},
@@ -166,6 +167,9 @@ fn lab(store: &Store, words: &[String]) -> Result<ExitCode, String> {
         let gone = format!("there is no colab {}; pick an account on the colab tab of cook", picks.colab);
         return Err(if find("colab").is_some() { gone } else { "colab is not installed".into() });
     };
+    if matches!(words.first().map(String::as_str), Some("run" | "new")) {
+        store.note_start(&Start { at: Timestamp::now(), home: home.path.clone() }).map_err(told)?;
+    }
     if let Some(mut status) = store.status() {
         forget(&mut status, home.tool, &home.name);
         store.keep_status(&status).map_err(told)?;

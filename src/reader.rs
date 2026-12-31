@@ -12,7 +12,8 @@ use jiff::Timestamp;
 use crate::{
     burn::{Dish, rank},
     news,
-    quota::{Account, News, Status},
+    quota::{Account, News, Status, Tool},
+    runs::{self, Run},
     shell::Shell,
     store::Picks,
     tools::{Home, homes},
@@ -22,6 +23,7 @@ use crate::{
 pub enum Found {
     Account(Box<Account>),
     News(News),
+    Runs(Vec<Run>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,7 +68,13 @@ impl Reader {
     pub fn start(before: Option<Status>, picks: &Picks) -> (Self, Status) {
         let (shell, now) = (Shell::default(), Timestamp::now());
         let (send, found) = mpsc::channel();
-        let before = before.unwrap_or(Status { version: 1, at: now, news: News::default(), accounts: Vec::new() });
+        let before = before.unwrap_or(Status {
+            version: 1,
+            at: now,
+            news: News::default(),
+            runs: Vec::new(),
+            accounts: Vec::new(),
+        });
         let homes = homes(&picks.names);
         let known = |home: &Home| {
             let mut account = Account::blank(home.tool, home.name.clone(), home.path.clone());
@@ -82,6 +90,7 @@ impl Reader {
         };
         let status = Status { at: now, accounts: homes.iter().map(known).collect(), ..before };
         let rows = rank(&status);
+        let labs: Vec<Home> = homes.iter().filter(|home| home.tool == Tool::Colab).cloned().collect();
         let mut waiting: Vec<Home> = homes
             .into_iter()
             .filter_map(|mut home| {
@@ -106,12 +115,18 @@ impl Reader {
         let told = status.news.read_at.map_or(FRESH, |at| now.as_second() - at.as_second());
         let news = !(0..FRESH).contains(&told) || status.news.offline;
         if news {
-            let shell = shell.clone();
+            let (send, shell) = (send.clone(), shell.clone());
             at_work.push(thread::spawn(move || {
                 let _ = send.send(Found::News(news::read(&shell)));
             }));
         }
-        let left = left + usize::from(news);
+        let runs = !labs.is_empty();
+        if runs {
+            at_work.push(thread::spawn(move || {
+                let _ = send.send(Found::Runs(runs::read(&labs)));
+            }));
+        }
+        let left = left + usize::from(news) + usize::from(runs);
         (Self { shell, found, queue, left, began: now, picks: picks.clone(), at_work }, status)
     }
 

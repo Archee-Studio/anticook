@@ -33,6 +33,71 @@
       }
     ]
   },
+  "runs": [
+    {
+      "account": "lab",
+      "name": "cook",
+      "gpu": "A100",
+      "start": "2026-12-31T09:48:00Z",
+      "seen": "2026-12-31T12:51:00Z",
+      "end": null,
+      "failed": false
+    },
+    {
+      "account": "lab",
+      "name": "eval",
+      "gpu": "T4",
+      "start": "2026-12-31T06:10:00Z",
+      "seen": "2026-12-31T08:32:00Z",
+      "end": "2026-12-31T08:32:00Z",
+      "failed": false
+    },
+    {
+      "account": "lab",
+      "name": "sweep",
+      "gpu": "L4",
+      "start": "2026-12-30T08:00:00Z",
+      "seen": "2026-12-30T18:40:00Z",
+      "end": "2026-12-30T18:40:00Z",
+      "failed": true
+    },
+    {
+      "account": "lab",
+      "name": "embed",
+      "gpu": "T4",
+      "start": "2026-12-29T10:00:00Z",
+      "seen": "2026-12-29T19:05:00Z",
+      "end": "2026-12-29T19:05:00Z",
+      "failed": false
+    },
+    {
+      "account": "lab",
+      "name": "warmup",
+      "gpu": "A100",
+      "start": "2026-12-27T07:00:00Z",
+      "seen": "2026-12-27T08:21:00Z",
+      "end": "2026-12-27T08:21:00Z",
+      "failed": false
+    },
+    {
+      "account": "home",
+      "name": "notebook",
+      "gpu": "T4",
+      "start": "2026-12-30T03:00:00Z",
+      "seen": "2026-12-30T07:12:00Z",
+      "end": "2026-12-30T07:12:00Z",
+      "failed": false
+    },
+    {
+      "account": "home",
+      "name": "probe",
+      "gpu": "L4",
+      "start": "2026-12-28T03:00:00Z",
+      "seen": "2026-12-28T03:26:00Z",
+      "end": "2026-12-28T03:26:00Z",
+      "failed": false
+    }
+  ],
   "accounts": [
     {
       "tool": "claude",
@@ -413,7 +478,8 @@
           {
             "name": "cook",
             "id": "made-up",
-            "kind": "A100"
+            "kind": "A100",
+            "doing": "train.py"
           }
         ]
       }

@@ -24,6 +24,7 @@ use crate::{
     mock,
     quota::{Account, GPUS, Status, Tool},
     reader::{Found, Reader},
+    runs::Run,
     tools::Mode,
 };
 
@@ -124,6 +125,17 @@ impl View {
         Ok(view)
     }
 
+    pub fn live(&self, run: &Run) -> bool {
+        let units =
+            self.labs().filter(|dish| dish.account.name == run.account).filter_map(|dish| dish.account.units.as_ref());
+        run.end.is_none() && units.flat_map(|units| &units.machines).any(|on| on.name.as_ref() == Some(&run.name))
+    }
+
+    pub fn rate(&self, gpu: &str) -> Option<(f64, bool)> {
+        let guess = || GPUS.iter().find(|known| known.name == gpu).map(|known| (known.rate, false));
+        self.rates.get(gpu).map(|rate| (*rate, true)).or_else(guess)
+    }
+
     fn learn(&mut self) {
         for units in self.status.accounts.iter().filter_map(|account| account.units.as_ref()) {
             if let ([machine], 1) = (&units.machines[..], units.on)
@@ -158,6 +170,7 @@ impl View {
                     (self.status.news.offline, self.status.news.odds) = (true, Vec::new());
                 }
                 Found::News(news) => self.status.news = news,
+                Found::Runs(runs) => self.status.runs = runs,
                 Found::Account(new) => {
                     let Some(old) = self.status.accounts.iter_mut().find(|old| old.same(&new)) else { continue };
                     let (last, hidden) = (old.last, old.hidden);
@@ -688,10 +701,38 @@ mod tests {
     fn a_rate_that_was_seen_replaces_the_guess() {
         let view = demo();
         assert_eq!(view.rates.iter().map(|(gpu, rate)| (gpu.as_str(), *rate)).collect::<Vec<_>>(), [("A100", 11.77)]);
-        let home = view.labs().find(|dish| dish.account.name == "home");
-        let notes = home.map(|home| advice::notes(&view, home)).unwrap_or_default();
-        assert!(notes.iter().any(|note| note.name == "A100" && note.text.ends_with(" 11.8/h")));
-        assert!(notes.iter().any(|note| note.name == "T4" && note.text.ends_with(" ~1.2/h")));
+        assert_eq!(
+            (view.rate("A100"), view.rate("T4"), view.rate("V6E1")),
+            (Some((11.77, true)), Some((1.2, false)), None)
+        );
+    }
+
+    fn card(view: &View, name: &str) -> Vec<advice::Note> {
+        view.labs().find(|dish| dish.account.name == name).map(|dish| advice::notes(view, dish)).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_colab_account_shows_what_agents_did_with_it() {
+        let mut view = demo();
+        let names = |notes: Vec<advice::Note>| notes.into_iter().map(|note| note.name).collect::<Vec<_>>();
+        assert_eq!(names(card(&view, "lab")), ["cook", "eval", "sweep", "embed", "warmup"]);
+        assert_eq!(names(card(&view, "home")), ["notebook", "probe"]);
+        assert!(card(&view, "lab")[0].text.ends_with("train.py") && card(&view, "lab")[2].text.ends_with("failed"));
+        view.status.runs.clear();
+        assert!(card(&view, "home")[0].text.contains("cook colab run"));
+    }
+
+    #[test]
+    fn a_machine_that_does_nothing_is_called_out() {
+        let mut view = demo();
+        view.click(Hit::Filter(Some(Tool::Colab)));
+        assert!(advice::orders(&view)[0].why.contains("A100 on"));
+        for units in view.status.accounts.iter_mut().filter_map(|account| account.units.as_mut()) {
+            units.machines.iter_mut().for_each(|machine| machine.doing = Some(String::new()));
+        }
+        view.update(Vec::new());
+        assert!(advice::orders(&view)[0].why.contains("does nothing"));
+        assert!(card(&view, "lab")[0].text.contains("idle"));
     }
 
     #[test]

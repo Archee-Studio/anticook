@@ -34,9 +34,18 @@ pub fn machines(answer: &str) -> Vec<Machine> {
         let mut parts = rest.split(" | ");
         let id = parts.next()?.trim().to_owned();
         let kind = parts.find_map(|part| part.strip_prefix("Hardware: "))?.trim().to_owned();
-        Some(Machine { name: (name != "?").then(|| name.to_owned()), id, kind })
+        Some(Machine { name: (name != "?").then(|| name.to_owned()), id, kind, doing: None })
     };
     answer.lines().filter_map(machine).collect()
+}
+
+pub fn doing(answer: &str, name: &str) -> Option<String> {
+    let line = answer.lines().find(|line| line.trim().starts_with(&format!("[{name}] ")))?;
+    let said = line.split(" | ").find_map(|part| part.strip_prefix("Status: "))?.trim();
+    match said.strip_prefix("BUSY (").and_then(|said| said.strip_suffix(')')) {
+        Some(work) => Some(work.split_once('(').map_or(work, |(_, file)| file.trim_end_matches(')')).to_owned()),
+        None => (said == "IDLE").then(String::new),
+    }
 }
 
 pub fn email(answer: &str) -> Option<String> {
@@ -94,6 +103,10 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
         })?;
     if found.on > 0 {
         found.machines = machines(&ask("sessions")?.out);
+        let said = ask("status").map(|said| said.out).unwrap_or_default();
+        for machine in &mut found.machines {
+            machine.doing = machine.name.as_ref().and_then(|name| doing(&said, name));
+        }
     }
     account.units = Some(found);
     account.email = match &home.known {
@@ -123,6 +136,15 @@ mod tests {
         let read = units(include_str!("../../answers/colab-0.8.1.txt"));
         assert_eq!(read, Ok(Units { left: 1840.25, rate: 11.77, on: 2, machines: Vec::new() }));
         assert!(units("Current balance: plenty").is_err() && units("").is_err());
+    }
+
+    #[test]
+    fn a_status_says_what_a_machine_is_doing() {
+        let said = include_str!("../../answers/colab-0.8.1-status.txt");
+        assert_eq!(doing(said, "cook").as_deref(), Some("train.py"));
+        assert_eq!(doing(said, "left").as_deref(), Some(""));
+        assert_eq!(doing(said, "other"), None);
+        assert_eq!(doing("[x] y | Status: BUSY (repl)", "x").as_deref(), Some("repl"));
     }
 
     #[test]

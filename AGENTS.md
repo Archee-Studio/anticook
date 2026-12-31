@@ -15,6 +15,7 @@ We build the agents that build the machines that build the world, so that more p
 | `src/shell.rs` | runs a tool, gives up in time, and leaves nothing running |
 | `src/news.rs` | public resets and the forecast |
 | `src/reader.rs` | asks the rows on top first, queues the rest, and hands over answers as they come |
+| `src/runs.rs` | what agents did on Colab, from the history its CLI keeps |
 | `src/store.rs` | what it remembers between runs |
 | `answers` | a real answer of each tool with the numbers changed, named by version |
 | `src/burn.rs` | what goes first, and why |

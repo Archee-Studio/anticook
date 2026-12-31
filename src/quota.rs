@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::runs::Run;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gpu {
     pub name: &'static str,
@@ -101,6 +103,14 @@ pub struct Machine {
     pub name: Option<String>,
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+impl Machine {
+    pub fn idle(&self) -> bool {
+        self.doing.as_ref().is_some_and(String::is_empty)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,14 +222,16 @@ pub struct Status {
     pub version: u32,
     pub at: Timestamp,
     pub news: News,
+    #[serde(default)]
+    pub runs: Vec<Run>,
     pub accounts: Vec<Account>,
 }
 
-pub fn masked(email: &str) -> String {
+pub fn masked(email: &str, hide: char) -> String {
     let (name, place) = email.split_once('@').unwrap_or((email, ""));
     let (first, last) = (name.chars().next(), name.chars().skip(1).last());
     let place = place.chars().take(2);
-    first.into_iter().chain(['…']).chain(last).chain(['@']).chain(place).chain(['…']).collect()
+    first.into_iter().chain([hide; 2]).chain(last).chain(['@']).chain(place).chain([hide; 2]).collect()
 }
 
 pub fn minutes(from: Timestamp, to: Timestamp) -> i64 {
@@ -246,8 +258,8 @@ mod tests {
 
     #[test]
     fn a_masked_email_shows_its_ends_only() {
-        assert_eq!(masked("chef@example.com"), "c…f@ex…");
-        assert_eq!(masked("c@example.com"), "c…@ex…");
-        assert_eq!(masked("chef"), "c…f@…");
+        assert_eq!(masked("chef@example.com", '•'), "c••f@ex••");
+        assert_eq!(masked("c@example.com", '*'), "c**@ex**");
+        assert_eq!(masked("chef", '•'), "c••f@••");
     }
 }

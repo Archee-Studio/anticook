@@ -6,6 +6,7 @@ pub mod news;
 pub mod quota;
 pub mod reader;
 pub mod report;
+pub mod runs;
 pub mod screen;
 pub mod shell;
 pub mod store;

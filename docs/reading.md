@@ -7,7 +7,7 @@
 | Claude Code | `claude auth status --json`, then `claude -p "/usage"` | `~/.claude`, and every `~/.claude-NAME` |
 | Codex | `codex app-server`: `account/read` and `account/rateLimits/read` | `~/.codex`, and every `~/.codex-NAME` |
 | Antigravity | `agy usage --json`, `agy login --status`, and `agy acp` for the plan | `~/.gemini`, and every `~/.gemini-NAME` |
-| Colab | `colab usage`, `colab sessions` when something is on, and `colab whoami` once a day | the CLI's own, and every `~/.colab-NAME` |
+| Colab | `colab usage`, `colab sessions` and `colab status` when something is on, and `colab whoami` once a day | the CLI's own, and every `~/.colab-NAME` |
 
 A Claude folder that other account folders link into holds shared files, so it is not listed as an account. Claude is asked without your settings, so your hooks don't run.
 
