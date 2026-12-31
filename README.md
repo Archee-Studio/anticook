@@ -10,8 +10,8 @@ cook
 On Windows:
 
 ```powershell
-scoop bucket add archee-studio https://github.com/Archee-Studio/scoop-bucket
-scoop install anticook
+scoop bucket add archee https://github.com/Archee-Studio/scoop-bucket
+scoop install archee/anticook
 ```
 
 You pay for Claude Code, Codex and Antigravity by the week, and what you don't use by the reset is gone. `cook` puts the account that is about to waste the most on top. Enter starts the real tool on it.
