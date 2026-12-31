@@ -188,7 +188,7 @@ pub fn heading(dish: &Dish) -> String {
         (Some(units), _) if dish.state == State::On => {
             let named = units.machines.first().and_then(|machine| machine.name.as_ref());
             let named = named.map_or(String::new(), |name| format!(", named {name}"));
-            format!("{} on{named}", units.kinds())
+            format!("{} on{named}; Delete stops it", units.kinds())
         }
         (Some(units), _) if units.left >= 1.0 => format!("{:.0} units last this long on a", units.left),
         (Some(_), _) => "no units left".into(),
