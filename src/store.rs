@@ -125,7 +125,11 @@ mod tests {
         assert_eq!(store.picks(), picks);
         fs::write(folder.join("picks.json"), "{")?;
         assert_eq!(store.picks(), Picks::default());
-        let start = |home: Option<&str>| Start { at: jiff::Timestamp::UNIX_EPOCH, home: home.map(Into::into) };
+        let start = |home: Option<&str>| Start {
+            at: jiff::Timestamp::UNIX_EPOCH,
+            name: "a".into(),
+            home: home.map(Into::into),
+        };
         for home in [None, Some("/w")] {
             store.note_start(&start(home))?;
         }

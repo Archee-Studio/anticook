@@ -7,7 +7,7 @@ use ratatui::{
 
 use super::{
     Hit, View,
-    advice::{ahead, heading, notes, orders, twin, verdict},
+    advice::{Look, ahead, heading, notes, orders, twin, verdict},
     font::Font,
     shade::{AMBER, ASH, BONE, CRIMSON, FAINT, GROUND, LIGHT, RAISED, STEEL, STONE},
 };
@@ -449,8 +449,11 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     let columns = Columns::of(area, view);
     let end = pen.bold(columns.name, area.y, &dish.name(), LIGHT);
     let end = pen.put(end + 2, area.y, &fit(&heading(view, dish), area.right().saturating_sub(end + 4) as usize), BONE);
-    let read =
-        if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
+    let read = match minutes(account.read_at, now) {
+        _ if account.reading => "reading".into(),
+        0 => "read now".into(),
+        long => format!("read {} ago", span(long)),
+    };
     let plan = account.plan.clone().or_else(|| twin(view, account, Tool::Agy)?.plan.clone());
     let facts = [
         account.email.as_deref().map(|email| masked(email, pen.rich('•', '*'))).filter(|_| thin),
@@ -469,8 +472,14 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     }
     for (y, note) in (area.y + 1..area.bottom()).zip(notes(view, dish)) {
         let end = if note.kind.is_empty() { columns.bar.x } else { columns.note };
-        pen.put(columns.name, y, &fit(&note.name, end.saturating_sub(columns.name + 1) as usize), STONE);
-        pen.put(columns.note, y, &fit(&note.kind, 7), STONE);
+        let ghost = note.look == Look::Ghost;
+        let ink = if ghost { FAINT } else { STONE };
+        if note.look == Look::Button {
+            pen.tab(columns.name, y, &note.name, Some((GROUND, BONE)), Hit::Enter);
+        } else {
+            pen.put(columns.name, y, &fit(&note.name, end.saturating_sub(columns.name + 1) as usize), ink);
+        }
+        pen.put(columns.note, y, &fit(&note.kind, 7), ink);
         let mut x = columns.bar.x;
         if let Some(bar) = &note.bar {
             let (full, bare) = pen.rich(("●", "·"), ("#", "."));
@@ -484,7 +493,7 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
             }
             x = columns.bar.right() + 2;
         }
-        pen.put(x, y, &fit(&note.text, area.right().saturating_sub(x) as usize), BONE);
+        pen.put(x, y, &fit(&note.text, area.right().saturating_sub(x) as usize), if ghost { FAINT } else { BONE });
     }
 }
 

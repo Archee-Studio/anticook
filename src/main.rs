@@ -167,14 +167,15 @@ fn lab(store: &Store, words: &[String]) -> Result<ExitCode, String> {
         let gone = format!("there is no colab {}; pick an account on the colab tab of cook", picks.colab);
         return Err(if find("colab").is_some() { gone } else { "colab is not installed".into() });
     };
-    if matches!(words.first().map(String::as_str), Some("run" | "new")) {
-        store.note_start(&Start { at: Timestamp::now(), home: home.path.clone() }).map_err(told)?;
+    let (words, name) = colab::on(words, &picks.gpu);
+    if let Some(name) = name {
+        store.note_start(&Start { at: Timestamp::now(), name, home: home.path.clone() }).map_err(told)?;
     }
     if let Some(mut status) = store.status() {
         forget(&mut status, home.tool, &home.name);
         store.keep_status(&status).map_err(told)?;
     }
-    begin(home.start(picks.mode, &colab::on(words, &picks.gpu)).map_err(told)?)
+    begin(home.start(picks.mode, &words).map_err(told)?)
 }
 
 fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {

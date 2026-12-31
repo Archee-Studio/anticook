@@ -46,6 +46,7 @@ pub enum Hit {
     Tool(Tool),
     Order(usize),
     Gpu(usize),
+    Enter,
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +438,7 @@ impl View {
             Hit::Row(row) if row == self.cursor => return self.cook(sure),
             Hit::Row(row) => self.cursor = row,
             Hit::Mode(mode) => self.mode = mode,
+            Hit::Enter => return self.cook(sure),
             Hit::Gpu(at) => self.gpu = GPUS[at].name.into(),
             Hit::Order(at) => {
                 if self.follows(at) {
@@ -719,7 +721,12 @@ mod tests {
         assert_eq!(names(card(&view, "home")), ["notebook", "probe"]);
         assert!(card(&view, "lab")[0].text.ends_with("train.py") && card(&view, "lab")[2].text.ends_with("failed"));
         view.status.runs.clear();
-        assert!(card(&view, "home")[0].text.contains("cook colab run"));
+        let empty = card(&view, "home");
+        assert!(
+            empty[0].look == advice::Look::Button && empty[1..].iter().all(|note| note.look == advice::Look::Ghost)
+        );
+        assert_eq!(empty[1].text.trim(), "~1.2 units");
+        assert!(card(&view, "spare").iter().all(|note| note.look == advice::Look::Ghost));
     }
 
     #[test]

@@ -17,7 +17,7 @@ It takes a few seconds, and an answer is good for five minutes. `state` is `cook
 
 ## Use a GPU
 
-`cook colab` is Google's Colab CLI on the account and the GPU the person picked. Every command of that CLI works. `run` and `new` get the picked GPU when you name none; the picked row of `cook status --json` says which one.
+`cook colab` is Google's Colab CLI on the account and the GPU the person picked. Every command of that CLI works. `run` and `new` get the picked GPU and a name when you give none; the picked row of `cook status --json` says which one.
 
 ```sh
 cook colab run --timeout 0 train.py --epochs 3

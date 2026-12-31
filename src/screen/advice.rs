@@ -3,7 +3,7 @@ use ratatui::style::Color;
 
 use super::{
     View,
-    shade::{AMBER, ASH, BONE, CRIMSON, LIGHT, STEEL, STONE},
+    shade::{AMBER, ASH, BONE, CRIMSON, FAINT, LIGHT, STEEL, STONE},
 };
 use crate::{
     burn::{Deadline, Dish, Plate, State},
@@ -35,16 +35,28 @@ pub struct Note {
     pub kind: String,
     pub bar: Option<Bar>,
     pub text: String,
+    pub look: Look,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Plain,
+    Ghost,
+    Button,
 }
 
 impl Note {
     fn say(name: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { name: name.into(), kind: String::new(), bar: None, text: text.into() }
+        Self { name: name.into(), kind: String::new(), bar: None, text: text.into(), look: Look::Plain }
+    }
+
+    fn enter(text: impl Into<String>) -> Self {
+        Self { look: Look::Button, ..Self::say("Enter", text) }
     }
 
     fn bar(name: impl Into<String>, share: f64, color: Color, text: String) -> Self {
         let bar = Bar { share, color, alive: color == CRIMSON, open: false };
-        Self { name: name.into(), kind: String::new(), bar: Some(bar), text }
+        Self { name: name.into(), kind: String::new(), bar: Some(bar), text, look: Look::Plain }
     }
 }
 
@@ -75,13 +87,21 @@ pub fn orders(view: &View) -> Vec<Order> {
         let idle = view
             .labs()
             .find(|dish| dish.account.units.as_ref().is_some_and(|units| units.machines.iter().any(Machine::idle)));
+        let units = || view.labs().filter_map(|dish| dish.account.units.as_ref());
+        let (machines, rate) = (units().map(|all| all.on).sum::<usize>(), units().map(|all| all.rate).sum::<f64>());
         let line = match (idle, first) {
             (Some(dish), _) => {
                 let why = format!("{}: a machine is on and does nothing; Delete stops it", dish.name());
                 Order { color: CRIMSON, ..say(why) }
             }
+            (None, Some(_)) if machines > 1 => say(format!("{machines} machines on, {rate:.1} units an hour together")),
             (None, Some(dish)) => say(format!("{}: {}", dish.name(), dish.why)),
-            _ => say(format!("cook colab run train.py gives your agents a {} on {}", view.gpu, view.picked)),
+            _ => {
+                let ready = view.labs().find(|dish| dish.account.name == view.picked);
+                let left = ready.and_then(|dish| dish.account.units.as_ref()).map(|units| units.left);
+                let ready = left.map_or(String::new(), |left| format!(", {left:.0} units ready"));
+                say(format!("your agents use {} on a {}{ready}", view.picked, view.gpu))
+            }
         };
         return vec![line, Order { color: ASH, ..say(week(view)) }];
     }
@@ -221,13 +241,17 @@ fn on(view: &View, runs: &[&Run], machine: &Machine, now: Timestamp) -> Spent {
 
 fn past(view: &View, run: &Run, now: Timestamp) -> Spent {
     let end = run.end.unwrap_or(run.seen);
-    let long = minutes(run.start, end);
+    let long = end.duration_since(run.start).as_secs_f64() / 60.0;
     Spent {
         name: run.name.clone(),
         gpu: run.gpu.clone(),
-        units: view.rate(&run.gpu).map(|(rate, sure)| (rate * long as f64 / 60.0, sure)),
-        minutes: Some(long),
-        says: if run.failed { "failed".into() } else { format!("{} ago", brief(minutes(end, now))) },
+        units: view.rate(&run.gpu).map(|(rate, sure)| (rate * long / 60.0, sure)),
+        minutes: Some(long as i64),
+        says: match minutes(end, now) {
+            _ if run.failed => "failed".into(),
+            0 => "just now".into(),
+            ago => format!("{} ago", brief(ago)),
+        },
         color: STONE,
         on: false,
     }
@@ -241,25 +265,40 @@ fn spent(view: &View, dish: &Dish, now: Timestamp) -> Vec<Spent> {
     all
 }
 
+fn ghosts(view: &View, dish: &Dish) -> Vec<Note> {
+    let (rate, _) = view.rate(&view.gpu).unwrap_or_default();
+    let ghost = |(name, hours): (&str, f64)| Note {
+        name: name.into(),
+        kind: view.gpu.clone(),
+        bar: Some(Bar { share: 100.0 * hours / 24.0, color: FAINT, alive: true, open: true }),
+        text: format!("{:>6} units", few(rate * hours, false)),
+        look: Look::Ghost,
+    };
+    let does = if dish.account.name == view.picked { "copy" } else { "pick it, copy" };
+    let ready = (dish.state != State::Cooked).then(|| Note::enter(format!("{does}  cook colab run train.py")));
+    ready.into_iter().chain([("an hour", 1.0), ("a night", 8.0), ("a day", 24.0)].map(ghost)).collect()
+}
+
+fn few(units: f64, sure: bool) -> String {
+    let about = if sure { "" } else { "~" };
+    if units < 1.0 { format!("{about}{units:.2}") } else { format!("{about}{units:.1}") }
+}
+
 fn lab(view: &View, dish: &Dish) -> Vec<Note> {
     let spent: Vec<Spent> = spent(view, dish, Timestamp::now()).into_iter().take(ROWS).collect();
     if spent.is_empty() {
-        return vec![
-            Note::say("your agent runs", "cook colab run train.py"),
-            Note::say("then you see", "each run here, with its time and its units"),
-        ];
+        return ghosts(view, dish);
     }
     let most = spent.iter().filter_map(|run| run.units).map(|(units, _)| units).fold(0.01, f64::max);
     let note = |run: Spent| {
         let units = run.units.map_or("-".into(), |(units, sure)| {
-            let about = if sure { "" } else { "~" };
-            if run.on { format!("{about}{units:.2}") } else { format!("{about}{units:.1}") }
+            if run.on { format!("{}{units:.2}", if sure { "" } else { "~" }) } else { few(units, sure) }
         });
-        let time = run.minutes.map_or("-".into(), span);
+        let time = run.minutes.map_or("-".into(), |long| if long == 0 { "<1m".into() } else { span(long) });
         let share = 100.0 * run.units.map_or(0.0, |(units, _)| units) / most;
         let text = format!("{units:>6} units {time:>6}  {}", run.says);
         let bar = Bar { share, color: run.color, alive: run.on, open: true };
-        Note { name: run.name, kind: run.gpu, bar: Some(bar), text }
+        Note { name: run.name, kind: run.gpu, bar: Some(bar), text, look: Look::Plain }
     };
     spent.into_iter().map(note).collect()
 }
@@ -271,12 +310,14 @@ fn week(view: &View) -> String {
     for run in view.status.runs.iter().filter(|run| minutes(run.start, now) < WEEK) {
         let end = if run.end.is_none() && view.live(run) { now } else { run.end.unwrap_or(run.seen) };
         runs += 1;
-        units += view.rate(&run.gpu).map_or(0.0, |(rate, _)| rate * minutes(run.start, end) as f64 / 60.0);
+        units +=
+            view.rate(&run.gpu).map_or(0.0, |(rate, _)| rate * end.duration_since(run.start).as_secs_f64() / 3600.0);
     }
+    let units = if units < 10.0 { format!("{units:.1}") } else { format!("{units:.0}") };
     match runs {
         0 => "no runs in the last 7 days".into(),
-        1 => format!("1 run in the last 7 days, about {units:.0} units"),
-        _ => format!("{runs} runs in the last 7 days, about {units:.0} units"),
+        1 => format!("1 run in the last 7 days, about {units} units"),
+        _ => format!("{runs} runs in the last 7 days, about {units} units"),
     }
 }
 
@@ -317,7 +358,7 @@ pub fn notes(view: &View, dish: &Dish) -> Vec<Note> {
             notes.extend(instead(view, dish));
         }
         (State::Out, _) => {
-            notes.push(Note::say("Enter", "signs in, your other logins stay as they are"));
+            notes.push(Note::enter("signs in, your other logins stay as they are"));
             notes.push(Note::say("Delete", "hides it, its folder stays"));
             notes.extend(instead(view, dish).filter(|_| dish.account.tool != Tool::Colab));
             return notes;

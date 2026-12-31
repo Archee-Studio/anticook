@@ -23,6 +23,7 @@ pub struct Run {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Start {
     pub at: Timestamp,
+    pub name: String,
     pub home: Option<PathBuf>,
 }
 
@@ -61,7 +62,8 @@ fn events(name: &str, lines: impl Iterator<Item = String>) -> Vec<Run> {
 }
 
 fn whose(run: &Run, starts: &[Start], homes: &[Home]) -> String {
-    let start = starts.iter().filter(|start| start.at <= run.start && run.start <= start.at + START);
+    let near = |start: &&Start| start.at <= run.start && run.start <= start.at + START;
+    let start = starts.iter().filter(|start| start.name == run.name).filter(near);
     let path = start.max_by_key(|start| start.at).and_then(|start| start.home.clone());
     let home = homes.iter().find(|home| home.tool == Tool::Colab && home.path == path);
     home.map(|home| home.name.clone()).unwrap_or_default()
@@ -120,6 +122,7 @@ mod tests {
         let run = &runs()[0];
         let start = |mins: i64, path: Option<&str>| Start {
             at: run.start - SignedDuration::from_mins(mins),
+            name: "work".into(),
             home: path.map(Into::into),
         };
         assert_eq!(whose(run, &[], &homes), "main");
@@ -127,5 +130,7 @@ mod tests {
         assert_eq!(whose(run, &[start(3, Some("/w")), start(1, None)], &homes), "main");
         assert_eq!(whose(run, &[start(30, Some("/w"))], &homes), "main");
         assert_eq!(whose(run, &[start(1, Some("/gone"))], &homes), "");
+        let other = Start { name: "other".into(), ..start(0, None) };
+        assert_eq!(whose(run, &[start(1, Some("/w")), other], &homes), "work");
     }
 }
