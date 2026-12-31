@@ -49,6 +49,7 @@ Only `src/tools` knows what a tool prints. When one changes its answer, save the
 - Without a Nerd Font the screen is plain ASCII. A test holds that.
 - Times are kept in UTC and shown in the time zone of the machine.
 - It works on macOS, Linux and Windows. Say which of them you tried.
+- An email is masked wherever it is shown, `c…f@ex…`: enough to tell two accounts apart, and safe to share a screen. A test holds that.
 - Made-up accounts use `example.com`.
 - The only picture here is a screenshot of made-up accounts.
 - No comments in code. The reason for something goes in `docs`.
