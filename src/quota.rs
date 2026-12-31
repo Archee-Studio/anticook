@@ -167,6 +167,13 @@ pub struct Status {
     pub accounts: Vec<Account>,
 }
 
+pub fn masked(email: &str) -> String {
+    let (name, place) = email.split_once('@').unwrap_or((email, ""));
+    let (first, last) = (name.chars().next(), name.chars().skip(1).last());
+    let place = place.chars().take(2);
+    first.into_iter().chain(['…']).chain(last).chain(['@']).chain(place).chain(['…']).collect()
+}
+
 pub fn minutes(from: Timestamp, to: Timestamp) -> i64 {
     (to.as_second() - from.as_second()).max(0) / 60
 }
@@ -183,4 +190,16 @@ pub fn span(minutes: i64) -> String {
 
 pub fn local(at: Timestamp) -> String {
     at.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_masked_email_shows_its_ends_only() {
+        assert_eq!(masked("chef@example.com"), "c…f@ex…");
+        assert_eq!(masked("c@example.com"), "c…@ex…");
+        assert_eq!(masked("chef"), "c…f@…");
+    }
 }

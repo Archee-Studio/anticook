@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     burn::{Plate, State},
-    quota::{Tool, WEEK, local, minutes, span},
+    quota::{Tool, WEEK, local, masked, minutes, span},
     tools::Mode,
 };
 
@@ -305,8 +305,8 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
         if thick > 1 {
             let plan = dish.account.plan.as_deref().unwrap_or_default();
             pen.put(columns.name + 7, y + 1, &fit(plan, columns.long + 8), ASH);
-            let who = dish.account.email.as_deref().unwrap_or_default();
-            pen.put(columns.bar.x, y + 1, &fit(who, columns.bar.width.into()), ASH);
+            let who = dish.account.email.as_deref().map(masked).unwrap_or_default();
+            pen.put(columns.bar.x, y + 1, &fit(&who, columns.bar.width.into()), ASH);
             let when = plate.map(|plate| local(view.status.at + SignedDuration::from_mins(plate.minutes)));
             pen.put(columns.reset, y + 1, &when.unwrap_or_default(), ASH);
         }
@@ -408,7 +408,7 @@ fn details(pen: &mut Pen, area: Rect, view: &View) {
     };
     let unsaid = || if account.reading { "-" } else { "the tool does not say" }.to_owned();
     let facts = [
-        ("email", account.email.clone().unwrap_or_else(unsaid)),
+        ("email", account.email.as_deref().map_or_else(unsaid, masked)),
         ("plan", account.plan.clone().unwrap_or_else(unsaid)),
         ("login", login),
         ("bank", bank),
@@ -623,6 +623,16 @@ mod tests {
             view.filter = Some(Tool::Codex);
             view.sift();
             assert_eq!(before, place(&view), "{scene}");
+        }
+    }
+
+    #[test]
+    fn no_page_shows_a_whole_email() {
+        for (wide, high) in [(80, 24), (145, 47)] {
+            let mut buf = sheet(wide, high);
+            draw(&mut buf, &view("rush"));
+            let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("@ex…") && !text.contains("example"));
         }
     }
 
