@@ -25,7 +25,7 @@ Closing `cook` stops the questions it still has open, except the ones to Colab. 
 
 ## Light and dark
 
-`cook` asks your terminal for its background color every two seconds and follows it. `COOK_THEME=light` or `COOK_THEME=dark` settles it. On Windows it is dark unless you say otherwise.
+`cook` asks your terminal for its background color every two seconds and follows it. The backgrounds are those of One Dark and One Light. `COOK_THEME=light` or `COOK_THEME=dark` settles it. On Windows it is dark unless you say otherwise.
 
 ## What it remembers
 

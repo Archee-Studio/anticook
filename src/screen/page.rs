@@ -145,14 +145,6 @@ impl Pen<'_> {
         }
     }
 
-    fn now(&mut self, area: Rect, time: f64, taken: u16) {
-        let text = self.rich("now →", "now >");
-        let at = share(time, area.width).min(area.width.saturating_sub(5));
-        if at > taken + 1 && area.width > 5 {
-            self.put(area.x + at, area.y, text, STONE);
-        }
-    }
-
     fn tank(&mut self, area: Rect, units: &Units, most: f64) {
         let (full, bare) = self.rich(("●", "·"), ("#", "."));
         let left = share(100.0 * units.left / most.max(1.0), area.width);
@@ -376,9 +368,6 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
             pen.put(columns.bar.x, y + 1, &fit(&who, columns.bar.width.into()), ASH);
             let ends = plate.map(|plate| plate.minutes).or(units.and_then(Units::lasts).filter(|at| *at < WEEK));
             let when = ends.map(|at| local(view.status.at + SignedDuration::from_mins(at)));
-            if chosen && plate.is_some_and(|plate| plate.state == State::Cook) {
-                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time), who.chars().count() as u16);
-            }
             pen.put(columns.reset, y + 1, &when.unwrap_or_default(), ASH);
         }
         if let Some(units) = units {
@@ -450,7 +439,7 @@ fn new(pen: &mut Pen, row: Rect, columns: &Columns, view: &View) {
     pen.put(at + 2, row.y, &folder.unwrap_or_default(), ASH);
 }
 
-fn details(pen: &mut Pen, area: Rect, view: &View) {
+fn details(pen: &mut Pen, area: Rect, view: &View, big: bool) {
     let Some(dish) = view.chosen() else { return };
     let (account, now) = (&dish.account, view.status.at);
     let x = area.x + 2;
@@ -459,6 +448,12 @@ fn details(pen: &mut Pen, area: Rect, view: &View) {
     let read =
         if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
     pen.right(area.right() - 1, area.y, &read, if account.trouble.is_some() { CRIMSON } else { ASH });
+    let area = if big {
+        pace(pen, Rect { x, width: area.width - 3, y: area.y + 1, height: 4 }, dish, view);
+        Rect { y: area.y + PACE, height: area.height - PACE, ..area }
+    } else {
+        area
+    };
     let half = area.width * 11 / 20;
     let mut windows = Vec::new();
     for pool in &account.quota.pools {
@@ -537,7 +532,7 @@ fn details(pen: &mut Pen, area: Rect, view: &View) {
     ];
     let x = area.x + half;
     let key = Rect { x: x + 37, width: area.right().saturating_sub(x + 37), ..area };
-    let keyed = key.width >= 22 && dish.plate.is_some();
+    let keyed = !big && key.width >= 22 && dish.plate.is_some();
     let end = if keyed { key.x } else { area.right() };
     for (y, (name, text)) in (area.y + 1..area.bottom()).zip(facts) {
         pen.put(x, y, name, STONE);
@@ -546,6 +541,47 @@ fn details(pen: &mut Pen, area: Rect, view: &View) {
     if keyed {
         explain(pen, key, dish);
     }
+}
+
+fn pace(pen: &mut Pen, area: Rect, dish: &Dish, view: &View) {
+    let bars = [area.y + 1, area.y + 2].map(|y| Rect { y, height: 1, ..area });
+    if let Some(units) = dish.account.units.as_ref().filter(|_| dish.account.signed_in) {
+        let most =
+            view.labs().filter_map(|dish| dish.account.units.as_ref()).map(|units| units.left).fold(0.0, f64::max);
+        pen.bold(
+            area.x,
+            area.y,
+            &format!("{:.0} units left", units.left),
+            if units.left < 1.0 { CRIMSON } else { AMBER },
+        );
+        if units.rate > 0.0 {
+            pen.right(area.right(), area.y, &format!("{:.0} units a day", units.rate * 24.0), STONE);
+        }
+        return bars.into_iter().for_each(|bar| pen.tank(bar, units, most));
+    }
+    bars.into_iter().for_each(|bar| pen.dots(bar, dish.plate.as_ref(), dish.account.reading));
+    let Some(plate) = &dish.plate else { return };
+    let used = format!("{:.0}% used", plate.used);
+    let end = pen.bold(area.x, area.y, &used, STONE);
+    let waste = plate.waste.filter(|waste| *waste >= 1.0 && plate.state == State::Cook);
+    let mut right = area.right();
+    if let Some(waste) = waste {
+        let text = format!("{waste:.0}% wasted");
+        right = right.saturating_sub(text.len() as u16);
+        pen.bold(right, area.y, &text, if plate.hurry { CRIMSON } else { LIGHT });
+    }
+    let rest = (100.0 - plate.used - waste.unwrap_or(0.0)).max(0.0);
+    if rest >= 1.0 {
+        let text = format!("{rest:.0}% {}", if plate.waste.is_some() { "more at this pace" } else { "left" });
+        let last = right.saturating_sub(text.len() as u16 + 3);
+        let at = (area.x + share(plate.used, area.width)).max(end + 3);
+        if last >= end + 3 {
+            pen.put(at.min(last), area.y, &text, STONE);
+        }
+    }
+    let text = pen.rich("now → ", "now > ").to_owned() + &format!("{:.0}% of the time is gone", plate.time);
+    let at = share(plate.time, area.width).min(area.width.saturating_sub(text.chars().count() as u16));
+    pen.put(area.x + at, area.y + 3, &text, STONE);
 }
 
 fn explain(pen: &mut Pen, area: Rect, dish: &Dish) {
@@ -624,6 +660,12 @@ fn roomy(area: Rect, rows: u16) -> bool {
     area.height >= rows.min(5) + 17
 }
 
+const PACE: u16 = 5;
+
+fn big(area: Rect, rows: u16) -> bool {
+    area.width >= 80 && area.height >= rows + 17 + PACE
+}
+
 fn pitch(area: Rect, rows: u16) -> u16 {
     let free = area.height.saturating_sub(17);
     (2..=3).rev().find(|pitch| rows.saturating_mul(*pitch) <= free + pitch / 3).unwrap_or(1)
@@ -677,9 +719,12 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
     }
     let rows = view.agents().count().max(view.labs().count()) as u16 + 1;
     let more = roomy(area, rows);
-    let pitch = pitch(area, rows);
-    let room = room(area, rows * pitch - pitch / 3);
-    let spare = area.height.saturating_sub(room + 17);
+    let big = big(area, rows);
+    let extra = if big { PACE } else { 0 };
+    let free = Rect { height: area.height - extra, ..area };
+    let pitch = pitch(free, rows);
+    let room = room(free, rows * pitch - pitch / 3);
+    let spare = free.height.saturating_sub(room + 17);
     let gap = if more { 1 + (spare / 4).min(1) } else { 0 };
     let [_, top, _, tabs, _, line, body, _, card, _, keys, _] = Layout::vertical([
         Constraint::Length(1),
@@ -690,7 +735,7 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
         Constraint::Length(1),
         Constraint::Length(room),
         Constraint::Length(gap),
-        Constraint::Length(if more { 5 } else { 0 }),
+        Constraint::Length(if more { 5 + extra } else { 0 }),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(spare.min(1)),
@@ -703,7 +748,7 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
     legend(pen, inner(line), view);
     list(pen, inner(body), view, pitch);
     if more {
-        details(pen, inner(card), view);
+        details(pen, inner(card), view, big);
     }
     foot(pen, inner(keys), view);
 }

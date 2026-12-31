@@ -2,29 +2,29 @@ use std::env;
 
 use ratatui::{buffer::Buffer, style::Color};
 
-pub const GROUND: Color = Color::Rgb(0x14, 0x13, 0x15);
-pub const RAISED: Color = Color::Rgb(0x26, 0x24, 0x26);
-pub const FAINT: Color = Color::Rgb(0x42, 0x3e, 0x3e);
-pub const ASH: Color = Color::Rgb(0x6c, 0x65, 0x62);
-pub const STONE: Color = Color::Rgb(0x92, 0x89, 0x84);
-pub const BONE: Color = Color::Rgb(0xe0, 0xd6, 0xcf);
-pub const LIGHT: Color = Color::Rgb(0xfb, 0xf0, 0xe6);
-pub const CRIMSON: Color = Color::Rgb(0xdc, 0x14, 0x3c);
-pub const STEEL: Color = Color::Rgb(0xb2, 0xbb, 0xcd);
+pub const GROUND: Color = Color::Rgb(0x28, 0x2c, 0x33);
+pub const RAISED: Color = Color::Rgb(0x36, 0x3c, 0x46);
+pub const FAINT: Color = Color::Rgb(0x59, 0x60, 0x6e);
+pub const ASH: Color = Color::Rgb(0x87, 0x8a, 0x98);
+pub const STONE: Color = Color::Rgb(0xa9, 0xaf, 0xbc);
+pub const BONE: Color = Color::Rgb(0xdc, 0xe0, 0xe5);
+pub const LIGHT: Color = Color::Rgb(0xff, 0xff, 0xff);
+pub const CRIMSON: Color = Color::Rgb(0xec, 0x2f, 0x50);
+pub const STEEL: Color = Color::Rgb(0x74, 0xad, 0xe8);
 
-pub const AMBER: Color = Color::Rgb(0xdd, 0xae, 0x55);
+pub const AMBER: Color = Color::Rgb(0xde, 0xc1, 0x84);
 
 const PAPER: [(Color, Color); 10] = [
-    (GROUND, Color::Rgb(0xf8, 0xf4, 0xef)),
-    (RAISED, Color::Rgb(0xeb, 0xe4, 0xdc)),
-    (FAINT, Color::Rgb(0xc6, 0xbd, 0xb5)),
-    (ASH, Color::Rgb(0x92, 0x89, 0x82)),
-    (STONE, Color::Rgb(0x6c, 0x64, 0x5f)),
-    (BONE, Color::Rgb(0x38, 0x32, 0x30)),
-    (LIGHT, Color::Rgb(0x17, 0x13, 0x12)),
-    (CRIMSON, Color::Rgb(0xc4, 0x10, 0x35)),
-    (STEEL, Color::Rgb(0x4d, 0x61, 0x8a)),
-    (AMBER, Color::Rgb(0x9c, 0x6a, 0x0c)),
+    (GROUND, Color::Rgb(0xfa, 0xfa, 0xfa)),
+    (RAISED, Color::Rgb(0xeb, 0xeb, 0xec)),
+    (FAINT, Color::Rgb(0xc0, 0xc0, 0xc4)),
+    (ASH, Color::Rgb(0x7e, 0x80, 0x86)),
+    (STONE, Color::Rgb(0x58, 0x58, 0x5a)),
+    (BONE, Color::Rgb(0x33, 0x34, 0x3a)),
+    (LIGHT, Color::Rgb(0x10, 0x11, 0x14)),
+    (CRIMSON, Color::Rgb(0xd0, 0x10, 0x3a)),
+    (STEEL, Color::Rgb(0x5c, 0x78, 0xe2)),
+    (AMBER, Color::Rgb(0x96, 0x73, 0x0f)),
 ];
 
 pub fn light(buf: &mut Buffer) {
@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn few_colors_stay_close() {
         assert_eq!(indexed(Color::Rgb(255, 255, 255)), Color::Indexed(255));
-        assert_eq!(indexed(CRIMSON), Color::Indexed(16 + 36 * 4 + 1));
-        assert_eq!(indexed(GROUND), Color::Indexed(233));
+        assert_eq!(indexed(CRIMSON), Color::Indexed(16 + 36 * 5 + 1));
+        assert_eq!(indexed(GROUND), Color::Indexed(236));
     }
 }
