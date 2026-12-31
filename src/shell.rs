@@ -156,7 +156,10 @@ mod tests {
         late.arg("sh").arg(&mark);
         shell.stop();
         assert!(shell.gentle().ask(&mut late, "", 0).is_err());
-        thread::sleep(Duration::from_millis(900));
+        let start = Instant::now();
+        while !mark.exists() && start.elapsed() < PATIENCE {
+            thread::sleep(BEAT);
+        }
         std::fs::remove_file(mark)
     }
 

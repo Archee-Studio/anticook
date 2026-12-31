@@ -170,10 +170,10 @@ impl Pen<'_> {
         }
     }
 
-    fn now(&mut self, area: Rect, time: f64, taken: u16) {
+    fn now(&mut self, area: Rect, time: f64) {
         let text = self.rich("now →", "now >");
         let at = share(time, area.width).min(area.width.saturating_sub(5));
-        if at > taken + 1 && area.width > 5 {
+        if area.width > 5 {
             self.put(area.x + at, area.y, text, STONE);
         }
     }
@@ -362,14 +362,13 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
             _ => pen.dots(bar, plate, dish.account.reading),
         }
         if thick > 1 {
-            let plan = dish.account.plan.as_deref().unwrap_or_default();
-            pen.put(columns.name + 7, y + 1, &fit(plan, columns.long + 8), ASH);
-            let who = dish.account.email.as_deref().map(masked).unwrap_or_default();
-            pen.put(columns.bar.x, y + 1, &fit(&who, columns.bar.width.into()), ASH);
+            let who = [dish.account.plan.clone(), dish.account.email.as_deref().map(masked)];
+            let who = who.into_iter().flatten().collect::<Vec<_>>().join("  ");
+            pen.put(columns.name + 7, y + 1, &fit(&who, columns.long + 8), ASH);
             let ends = plate.map(|plate| plate.minutes).or(units.and_then(Units::lasts).filter(|at| *at < WEEK));
             let when = ends.map(|at| local(view.status.at + SignedDuration::from_mins(at)));
             if chosen && plate.is_some_and(|plate| plate.state == State::Cook) {
-                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time), who.chars().count() as u16);
+                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time));
             }
             pen.put(columns.reset, y + 1, &when.unwrap_or_default(), ASH);
         }
