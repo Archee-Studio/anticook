@@ -38,11 +38,12 @@ pub enum Hit {
     Filter(Option<Tool>),
     Mode(Mode),
     New,
+    Tool(Tool),
 }
 
 #[derive(Debug, Clone)]
 pub struct New {
-    pub tool: Tool,
+    pub tool: Option<Tool>,
     pub name: String,
 }
 
@@ -51,7 +52,7 @@ pub enum End {
     Quit,
     Start(Account),
     Login(Account),
-    New(New),
+    New(Tool, String),
 }
 
 #[derive(Debug, Clone)]
@@ -190,23 +191,25 @@ impl View {
     fn write(&mut self, key: KeyEvent) -> Option<End> {
         let new = self.new.as_mut()?;
         match key.code {
-            KeyCode::Left => new.tool = new.tool.next(-1),
-            KeyCode::Right | KeyCode::Tab => new.tool = new.tool.next(1),
+            KeyCode::Left => new.tool = Some(new.tool.map_or(Tool::Agy, |tool| tool.next(-1))),
+            KeyCode::Right | KeyCode::Tab => new.tool = Some(new.tool.map_or(Tool::Claude, |tool| tool.next(1))),
             KeyCode::Backspace => {
                 new.name.pop();
             }
             KeyCode::Char(typed) if letter(typed.to_ascii_lowercase()) && new.name.len() < 24 => {
                 new.name.push(typed.to_ascii_lowercase());
             }
+            KeyCode::Enter if new.tool.is_none() => self.said = Some("choose claude, codex or agy first".into()),
             KeyCode::Enter if !new.name.is_empty() => {
-                let new = self.new.take()?;
-                let name = format!("{} {}", new.tool.name(), new.name);
-                let old = self.status.accounts.iter().find(|old| old.tool == new.tool && old.name == new.name);
+                let New { tool, name: typed } = self.new.take()?;
+                let tool = tool?;
+                let name = format!("{} {typed}", tool.name());
+                let old = self.status.accounts.iter().find(|old| old.tool == tool && old.name == typed);
                 match old {
                     Some(old) if old.signed_in => self.said = Some(format!("{name} is already in the list")),
                     _ if self.scene.is_some() => self.said = Some(format!("would open the login for {name}")),
                     Some(old) => return Some(End::Login(old.clone())),
-                    None => return Some(End::New(new)),
+                    None => return Some(End::New(tool, typed)),
                 }
             }
             KeyCode::Esc => self.new = None,
@@ -217,7 +220,7 @@ impl View {
 
     fn cook(&mut self, sure: bool) -> Option<End> {
         if self.on_new() {
-            self.new = Some(New { tool: self.filter.unwrap_or(Tool::Claude), name: String::new() });
+            self.new = Some(New { tool: self.filter, name: String::new() });
             return None;
         }
         let dish = self.chosen()?;
@@ -294,8 +297,14 @@ impl View {
 
     pub fn click(&mut self, hit: Hit) -> Option<End> {
         let sure = std::mem::take(&mut self.sure);
-        (self.said, self.touched, self.new) = (None, true, None);
+        (self.said, self.touched) = (None, true);
+        if let (Hit::Tool(tool), Some(new)) = (hit, &mut self.new) {
+            new.tool = Some(tool);
+            return None;
+        }
+        self.new = None;
         match hit {
+            Hit::Tool(_) => {}
             Hit::New => {
                 self.cursor = self.rows.len();
                 return self.cook(sure);
@@ -441,9 +450,25 @@ mod tests {
             assert!(press(KeyCode::Char(typed)).is_none());
         }
         let end = press(KeyCode::Enter);
-        assert!(matches!(end, Some(End::New(new)) if new.tool == Tool::Agy && new.name == "spare"));
-        view.new = Some(New { tool: Tool::Claude, name: "work".into() });
+        assert!(matches!(end, Some(End::New(Tool::Agy, name)) if name == "spare"));
+        view.new = Some(New { tool: Some(Tool::Claude), name: "work".into() });
         assert!(view.press(KeyCode::Enter.into()).is_none() && view.said.is_some());
+    }
+
+    #[test]
+    fn a_new_account_takes_the_tool_you_filter_by_and_never_guesses_one() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.cursor = view.rows.len();
+        view.press(KeyCode::Enter.into());
+        view.press(KeyCode::Char('x').into());
+        assert!(view.press(KeyCode::Enter.into()).is_none() && view.said.is_some());
+        assert!(view.new.as_ref().is_some_and(|new| new.tool.is_none() && new.name == "x"));
+        view.click(Hit::Tool(Tool::Codex));
+        assert!(matches!(view.press(KeyCode::Enter.into()), Some(End::New(Tool::Codex, _))));
+        view.click(Hit::Filter(Some(Tool::Agy)));
+        view.cursor = view.rows.len();
+        view.press(KeyCode::Enter.into());
+        assert!(view.new.is_some_and(|new| new.tool == Some(Tool::Agy)));
     }
 
     #[test]

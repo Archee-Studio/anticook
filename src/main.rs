@@ -141,7 +141,7 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
             End::Quit => return Ok(ExitCode::SUCCESS),
             End::Start(account) => return begin(Home::of(&account).start(view.mode, &asked.rest).map_err(told)?),
             End::Login(account) => Ok(Home::of(&account)),
-            End::New(new) => add(new.tool, &new.name),
+            End::New(tool, name) => add(tool, &name),
         };
         let run = |mut command: Command| Ok(command.status()?.success());
         said = Some(home.and_then(|home| sign_in(&home, run)).unwrap_or_else(|err| err.to_string()));

@@ -1,6 +1,6 @@
 # More than one account
 
-Choose **new account** at the end of the list, pick the tool with the arrows, type a name and press Enter. `cook` makes one new folder and opens the tool's own login. When you are done, you are back in the list.
+Choose **new account** at the end of the list, pick the tool with the left and right arrows, type a name and press Enter. `cook` makes one new folder and opens the tool's own login. When you are done, you are back in the list.
 
 | Tool | New folder | How it stays apart |
 | --- | --- | --- |

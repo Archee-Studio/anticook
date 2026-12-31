@@ -350,11 +350,15 @@ fn new(pen: &mut Pen, row: Rect, columns: &Columns, view: &View) {
         pen.put(columns.name + 7, row.y, "new account", if chosen { LIGHT } else { STONE });
         return;
     };
-    pen.put(columns.name, row.y, new.tool.name(), LIGHT);
+    pen.put(columns.name, row.y, "+", LIGHT);
     let at = pen.bold(columns.name + 7, row.y, &new.name, LIGHT);
-    pen.put(at, row.y, "_", CRIMSON);
-    let folder = format!("~/{}{}", new.tool.folder(), new.name);
-    pen.put(columns.bar.x.max(at + 3), row.y, &folder, ASH);
+    pen.put(at, row.y, "_", if new.tool.is_some() { CRIMSON } else { ASH });
+    let mut at = columns.bar.x.max(at + 3);
+    for tool in Tool::ALL {
+        at = pen.tab(at, row.y, tool.name(), (new.tool == Some(tool)).then_some((GROUND, BONE)), Hit::Tool(tool));
+    }
+    let folder = new.tool.filter(|_| !new.name.is_empty()).map(|tool| format!("~/{}{}", tool.folder(), new.name));
+    pen.put(at + 2, row.y, &folder.unwrap_or_default(), ASH);
 }
 
 fn details(pen: &mut Pen, area: Rect, view: &View) {
@@ -435,12 +439,13 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
             Some(dish) if dish.state == State::Out => "sign in",
             Some(_) => "cook",
         };
-        let keys = match view.new {
+        let keys = match &view.new {
+            Some(new) if new.tool.is_none() => [(left, "choose a tool"), ("type", "name"), ("Esc", "back"), ("", "")],
             Some(_) => [(left, "tool"), ("type", "name"), ("Enter", "sign in"), ("Esc", "back")],
             None => [(up, "account"), (left, "tool"), ("Enter", enter), ("type", "search")],
         };
         for (key, does) in keys {
-            if at as usize + key.chars().count() + does.len() + 2 > modes as usize {
+            if key.is_empty() || at as usize + key.chars().count() + does.len() + 2 > modes as usize {
                 break;
             }
             at = pen.put(at, y, key, BONE);
@@ -507,8 +512,9 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
             let line = Rect::new(area.x, y, area.width, 1);
             pen.clear(line, GROUND);
             pen.hits.push((line, Hit::New));
-            let text =
-                view.new.as_ref().map_or("+ new account".into(), |new| format!("{} {}_", new.tool.name(), new.name));
+            let text = view.new.as_ref().map_or("+ new account".into(), |new| {
+                format!("+ {} {}_", new.tool.map_or("left/right: tool", Tool::name), new.name)
+            });
             pen.put(area.x + 2, y, &text, LIGHT);
         }
         return;
