@@ -7,6 +7,7 @@ Choose **new account** at the end of the list, pick the tool with the left and r
 | Claude Code | `~/.claude-NAME` | `CLAUDE_CONFIG_DIR` |
 | Codex | `~/.codex-NAME` | `CODEX_HOME`, with the login kept in that folder |
 | Antigravity | `~/.gemini-NAME` | `--gemini_dir`, with the login kept in that folder |
+| Colab | `~/.colab-NAME` | `--auth adc` and `--config`, with `CLOUDSDK_CONFIG` |
 
 A new folder starts without your settings, skills and history. `cook name codex main work` changes what an account is called in the list. Delete hides an account that is signed out, and leaves its folder as it is.
 
@@ -15,6 +16,24 @@ A new folder starts without your settings, skills and history. `cook name codex 
 A new account never uses a folder that is already there, and `cook` never signs anything out.
 
 Antigravity needs more care, because it keeps one login in the keychain for every folder. `cook` starts an added account with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, which Google does not document and may change. On macOS the login also runs in a sandbox that can't reach the keychain, so if the setting ever stops working, the new login fails and the old one stays. On Linux and Windows there is only the setting. After each login `cook` checks that your main account is still the same person.
+
+The [Colab CLI](https://github.com/googlecolab/google-colab-cli) keeps one login too. An added Colab account doesn't touch it: it signs in with `gcloud auth application-default login`, the second way Google documents for that CLI, into its own folder. You need the Google Cloud CLI for that, and only for that.
+
+## Colab
+
+The `colab` tab is there when the Colab CLI is installed. It is not part of `all`, because units don't run out at the end of the week.
+
+Colab is for your agents, so there is nothing to start here. Enter picks the account they use and copies a line you can paste to one. From then on `cook colab` is the Colab CLI on that account, with every command it has:
+
+```sh
+cook colab run train.py
+```
+
+`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself.
+
+`cook --skill` is the page an agent reads first. It tells the agent to stop what it started, and to stop and ask when the units are gone. Delete, twice, stops a machine that was left on. `cook` can't see if a machine is busy, so it only says what is on.
+
+[Colab](https://research.google.com/colaboratory/faq.html) forbids several accounts to get around its limits. There is one picked account at a time and only you change it, on this screen. `cook` never spreads a job over two and never moves on when one is empty. Whether you may have a second account at all is between you and Google.
 
 ## The rules of the tools
 

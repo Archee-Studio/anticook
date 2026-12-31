@@ -2,7 +2,7 @@ use std::{env, ffi::OsString, fs, path::Path, process::Command};
 
 use crate::{
     quota::Tool,
-    shell::Shell,
+    shell::{Shell, find},
     tools::{Home, Trouble, agy},
 };
 
@@ -14,6 +14,9 @@ pub fn letter(letter: char) -> bool {
 
 pub fn add(tool: Tool, name: &str) -> Result<Home, Trouble> {
     let base = env::home_dir().ok_or_else(|| Trouble("no home folder".into()))?;
+    if tool == Tool::Colab && find("gcloud").is_none() {
+        return Err(Trouble("an added colab account signs in with gcloud; install the Google Cloud CLI first".into()));
+    }
     make(&base, tool, name)
 }
 
@@ -30,6 +33,7 @@ fn make(base: &Path, tool: Tool, name: &str) -> Result<Home, Trouble> {
         Tool::Claude => fs::write(path.join(".claude.json"), "{}\n")?,
         Tool::Codex => fs::write(path.join("config.toml"), "cli_auth_credentials_store = \"file\"\n")?,
         Tool::Agy => fs::create_dir(path.join("antigravity-cli"))?,
+        Tool::Colab => fs::write(path.join("sessions.json"), "{}\n")?,
     }
     Ok(Home { tool, name: name.into(), path: Some(path), known: None })
 }

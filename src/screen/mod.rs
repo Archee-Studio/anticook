@@ -1,5 +1,6 @@
 use std::{
-    io,
+    collections::VecDeque,
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
@@ -21,16 +22,19 @@ use crate::{
     burn::{Dish, State, rank},
     login::letter,
     mock,
-    quota::{Account, Status, Tool},
+    quota::{Account, GPUS, Status, Tool},
     reader::{Found, Reader},
     tools::Mode,
 };
 
+pub mod advice;
 pub mod font;
 pub mod page;
 pub mod shade;
+pub mod theme;
 
 use font::Font;
+use theme::{EVERY, Ear, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -39,6 +43,8 @@ pub enum Hit {
     Mode(Mode),
     New,
     Tool(Tool),
+    Order(usize),
+    Gpu(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +59,7 @@ pub enum End {
     Start(Account),
     Login(Account),
     New(Tool, String),
+    Stop(Account),
 }
 
 #[derive(Debug, Clone)]
@@ -64,10 +71,14 @@ pub struct View {
     pub query: String,
     pub filter: Option<Tool>,
     pub new: Option<New>,
+    pub picked: String,
+    pub gpu: String,
+    copies: bool,
     pub mode: Mode,
     pub said: Option<String>,
     pub font: Font,
     pub playing: Duration,
+    pub alive: bool,
     pub waiting: bool,
     scene: Option<usize>,
     touched: bool,
@@ -78,17 +89,21 @@ impl View {
     pub fn new(status: Status, mode: Mode) -> Self {
         let all = rank(&status);
         Self {
-            rows: all.clone(),
+            rows: all.iter().filter(|dish| dish.account.tool != Tool::Colab).cloned().collect(),
             all,
             status,
             cursor: 0,
             query: String::new(),
             filter: None,
             new: None,
+            picked: "main".into(),
+            gpu: GPUS[0].into(),
+            copies: false,
             mode,
             said: None,
             font: Font::Plain,
             playing: Duration::ZERO,
+            alive: true,
             waiting: false,
             scene: None,
             touched: false,
@@ -98,11 +113,28 @@ impl View {
 
     pub fn demo(scene: &str) -> Result<Self, String> {
         let status = mock::load(scene, Timestamp::now())?;
-        Ok(Self { scene: mock::SCENES.iter().position(|(name, _)| *name == scene), ..Self::new(status, Mode::Auto) })
+        Ok(Self {
+            scene: mock::SCENES.iter().position(|(name, _)| *name == scene),
+            picked: "lab".into(),
+            ..Self::new(status, Mode::Auto)
+        })
     }
 
     pub fn chosen(&self) -> Option<&Dish> {
         self.rows.get(self.cursor)
+    }
+
+    pub fn agents(&self) -> impl Iterator<Item = &Dish> {
+        self.all.iter().filter(|dish| dish.account.tool != Tool::Colab)
+    }
+
+    pub fn labs(&self) -> impl Iterator<Item = &Dish> {
+        self.all.iter().filter(|dish| dish.account.tool == Tool::Colab)
+    }
+
+    pub fn tools(&self) -> Vec<Tool> {
+        let lab = self.status.accounts.iter().any(|account| account.tool == Tool::Colab);
+        Tool::ALL.into_iter().filter(|tool| *tool != Tool::Colab || lab).collect()
     }
 
     pub fn update(&mut self, found: Vec<Found>) {
@@ -163,14 +195,15 @@ impl View {
                 account.email.as_deref().unwrap_or_default()
             )
             .to_lowercase();
-            self.filter.is_none_or(|tool| tool == account.tool) && words.iter().all(|word| text.contains(word))
+            self.filter.map_or(account.tool != Tool::Colab, |tool| tool == account.tool)
+                && words.iter().all(|word| text.contains(word))
         };
         self.rows = self.all.iter().filter(fits).cloned().collect();
         self.cursor = self.cursor.min(self.end());
     }
 
     fn turn(&mut self, step: isize) {
-        let stops = [None, Some(Tool::Claude), Some(Tool::Codex), Some(Tool::Agy)];
+        let stops: Vec<_> = [None].into_iter().chain(self.tools().into_iter().map(Some)).collect();
         let at = stops.iter().position(|stop| *stop == self.filter).unwrap_or(0) as isize;
         self.filter = stops[(at + step).rem_euclid(stops.len() as isize) as usize];
         self.cursor = 0;
@@ -189,17 +222,23 @@ impl View {
     }
 
     fn write(&mut self, key: KeyEvent) -> Option<End> {
+        let tools = self.tools();
         let new = self.new.as_mut()?;
+        let step = |tool: Option<Tool>, by: isize| {
+            let at = tool.and_then(|tool| tools.iter().position(|known| *known == tool));
+            let to = at.map_or(if by < 0 { -1 } else { 0 }, |at| at as isize + by);
+            tools.get(to.rem_euclid(tools.len() as isize) as usize).copied()
+        };
         match key.code {
-            KeyCode::Left => new.tool = Some(new.tool.map_or(Tool::Agy, |tool| tool.next(-1))),
-            KeyCode::Right | KeyCode::Tab => new.tool = Some(new.tool.map_or(Tool::Claude, |tool| tool.next(1))),
+            KeyCode::Left => new.tool = step(new.tool, -1),
+            KeyCode::Right | KeyCode::Tab => new.tool = step(new.tool, 1),
             KeyCode::Backspace => {
                 new.name.pop();
             }
             KeyCode::Char(typed) if letter(typed.to_ascii_lowercase()) && new.name.len() < 24 => {
                 new.name.push(typed.to_ascii_lowercase());
             }
-            KeyCode::Enter if new.tool.is_none() => self.said = Some("choose claude, codex or agy first".into()),
+            KeyCode::Enter if new.tool.is_none() => self.said = Some("choose a tool with left and right first".into()),
             KeyCode::Enter if !new.name.is_empty() => {
                 let New { tool, name: typed } = self.new.take()?;
                 let tool = tool?;
@@ -218,12 +257,60 @@ impl View {
         None
     }
 
+    fn follows(&mut self, at: usize) -> bool {
+        let Some(account) = advice::orders(self).into_iter().nth(at).and_then(|order| order.open) else { return false };
+        self.query.clear();
+        if self.filter.is_some_and(|tool| tool != account.tool) {
+            self.filter = None;
+        }
+        self.sift();
+        let row = self.rows.iter().position(|dish| dish.account.same(&account));
+        self.cursor = row.unwrap_or(self.cursor);
+        row.is_some()
+    }
+
+    fn pick(&mut self) {
+        let Some(dish) = self.chosen() else { return };
+        let (name, state) = (dish.account.name.clone(), dish.state);
+        self.said = Some(match state {
+            State::Cooked => format!("agents now use {name}, but it has no units"),
+            _ => format!("agents now use {name} on a {}; paste the copied line to yours", self.gpu),
+        });
+        (self.picked, self.copies) = (name, true);
+    }
+
+    fn go(&mut self, end: End, would: String) -> Option<End> {
+        if self.scene.is_some() {
+            self.said = Some(would);
+            return None;
+        }
+        Some(end)
+    }
+
+    fn delete(&mut self, sure: bool) -> Option<End> {
+        let Some(dish) = self.chosen().filter(|dish| dish.state == State::On) else {
+            self.hide();
+            return None;
+        };
+        let (name, account) = (dish.name(), dish.account.clone());
+        let kinds = account.units.as_ref()?.kinds();
+        if sure {
+            return self.go(End::Stop(account), format!("would stop {kinds} on {name}"));
+        }
+        (self.said, self.sure) = (Some(format!("Delete again stops {kinds}; the files on it are gone")), true);
+        None
+    }
+
     fn cook(&mut self, sure: bool) -> Option<End> {
         if self.on_new() {
             self.new = Some(New { tool: self.filter, name: String::new() });
             return None;
         }
         let dish = self.chosen()?;
+        if dish.account.tool == Tool::Colab && dish.state != State::Out {
+            self.pick();
+            return None;
+        }
         let (name, account) = (dish.name(), dish.account.clone());
         let warning = match (dish.state, dish.bank) {
             (State::Cooked, Some(bank)) if bank.now => {
@@ -264,6 +351,10 @@ impl View {
             KeyCode::Down => self.cursor = (self.cursor + 1).min(self.end()),
             KeyCode::Left => self.turn(-1),
             KeyCode::Right => self.turn(1),
+            KeyCode::BackTab if self.filter == Some(Tool::Colab) => {
+                let at = GPUS.iter().position(|gpu| *gpu == self.gpu).map_or(0, |at| at + 1);
+                self.gpu = GPUS[at % GPUS.len()].into();
+            }
             KeyCode::BackTab => self.mode = if self.mode == Mode::Yolo { Mode::Auto } else { Mode::Yolo },
             KeyCode::Enter => return self.cook(sure),
             KeyCode::Esc if !self.query.is_empty() || self.filter.is_some() => {
@@ -272,7 +363,7 @@ impl View {
                 self.sift();
             }
             KeyCode::Esc => return Some(End::Quit),
-            KeyCode::Backspace | KeyCode::Delete if self.query.is_empty() => self.hide(),
+            KeyCode::Backspace | KeyCode::Delete if self.query.is_empty() => return self.delete(sure),
             KeyCode::Backspace => {
                 self.query.pop();
                 self.sift();
@@ -281,8 +372,14 @@ impl View {
                 if let Some(Ok(view)) =
                     self.scene.map(|scene| Self::demo(mock::SCENES[(scene + 1) % mock::SCENES.len()].0))
                 {
-                    *self = Self { font: self.font, playing: self.playing, mode: self.mode, ..view };
+                    *self =
+                        Self { font: self.font, playing: self.playing, mode: self.mode, gpu: self.gpu.clone(), ..view };
                 }
+            }
+            KeyCode::Char(digit @ '1'..='9')
+                if self.query.is_empty() && self.follows(digit as usize - '1' as usize) =>
+            {
+                return self.cook(sure);
             }
             KeyCode::Char(' ') if self.query.is_empty() => {}
             KeyCode::Char(letter) => {
@@ -312,6 +409,12 @@ impl View {
             Hit::Row(row) if row == self.cursor => return self.cook(sure),
             Hit::Row(row) => self.cursor = row,
             Hit::Mode(mode) => self.mode = mode,
+            Hit::Gpu(at) => self.gpu = GPUS[at].into(),
+            Hit::Order(at) => {
+                if self.follows(at) {
+                    return self.cook(sure);
+                }
+            }
             Hit::Filter(filter) => {
                 self.filter = filter;
                 self.cursor = 0;
@@ -322,24 +425,51 @@ impl View {
     }
 }
 
-pub fn run(view: &mut View, reader: Option<&mut Reader>) -> io::Result<End> {
+pub fn run(view: &mut View, reader: Option<&mut Reader>, picked: &dyn Fn(&str, &str)) -> io::Result<End> {
     let mut terminal = ratatui::init();
-    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| serve(&mut terminal, view, reader));
+    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| serve(&mut terminal, view, reader, picked));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
+pub const LINE: &str = "You can use a GPU with cook colab. Run cook --skill first, it tells you how.";
+const COPY: &str = "\x1b]52;c;WW91IGNhbiB1c2UgYSBHUFUgd2l0aCBjb29rIGNvbGFiLiBSdW4gY29vayAtLXNraWxsIGZpcnN0LCBpdCB0ZWxscyB5b3UgaG93Lg==\x07";
+
+fn copy() -> io::Result<()> {
+    io::stdout().write_all(COPY.as_bytes())?;
+    io::stdout().flush()
+}
+
 const FRAME: Duration = Duration::from_millis(70);
-const REST: Duration = Duration::from_secs(20);
+const REST: Duration = Duration::from_mins(3);
 const TICK: Duration = Duration::from_secs(30);
 
-fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mut Reader>) -> io::Result<End> {
+fn serve(
+    terminal: &mut DefaultTerminal,
+    view: &mut View,
+    mut reader: Option<&mut Reader>,
+    picked: &dyn Fn(&str, &str),
+) -> io::Result<End> {
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
+    let mut early = VecDeque::new();
     let full = shade::full();
     let start = Instant::now();
     let mut active = Instant::now();
+    let mut ear = Ear::here();
     loop {
+        ear.ask()?;
+        if let Some(wait) = ear.wait() {
+            if event::poll(wait)? {
+                let event = event::read()?;
+                if !ear.hears(&event) {
+                    early.push_back(event);
+                }
+            } else {
+                ear.rest();
+            }
+            continue;
+        }
         view.playing = start.elapsed();
         if let Some(reader) = &mut reader {
             let found = reader.take();
@@ -348,24 +478,35 @@ fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mu
                 view.update(found);
             }
         }
-        let wait = match active.elapsed() < REST || view.waiting {
+        view.alive = active.elapsed() < REST || view.waiting;
+        let wait = match view.alive {
             true => FRAME,
             false => TICK,
         };
+        let wait = if ear.asks() { wait.min(EVERY) } else { wait };
         let drawn = Instant::now();
         execute!(io::stdout(), BeginSynchronizedUpdate)?;
         terminal.draw(|frame| {
             hits = page::draw(frame.buffer_mut(), view);
+            if ear.theme == Some(Theme::Light) {
+                shade::light(frame.buffer_mut());
+            }
             if !full {
                 shade::thin(frame.buffer_mut());
             }
         })?;
         execute!(io::stdout(), EndSynchronizedUpdate)?;
-        if !event::poll(wait.saturating_sub(drawn.elapsed()))? {
+        let event = match early.pop_front() {
+            Some(event) => event,
+            None if event::poll(wait.saturating_sub(drawn.elapsed()))? => event::read()?,
+            None => continue,
+        };
+        if ear.hears(&event) {
             continue;
         }
         active = Instant::now();
-        let end = match event::read()? {
+        let before = (view.picked.clone(), view.gpu.clone());
+        let end = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => view.press(key),
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => view.press(KeyCode::Up.into()),
@@ -379,6 +520,12 @@ fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mu
             },
             _ => None,
         };
+        if std::mem::take(&mut view.copies) {
+            copy()?;
+        }
+        if (&view.picked, &view.gpu) != (&before.0, &before.1) {
+            picked(&view.picked, &view.gpu);
+        }
         if let Some(end) = end {
             return Ok(end);
         }
@@ -445,7 +592,8 @@ mod tests {
         let mut view = View::new(demo().status, Mode::Auto);
         view.cursor = view.rows.len() - 1;
         let mut press = |code: KeyCode| view.press(code.into());
-        assert!(press(KeyCode::Down).is_none() && press(KeyCode::Enter).is_none() && press(KeyCode::Left).is_none());
+        assert!(press(KeyCode::Down).is_none() && press(KeyCode::Enter).is_none());
+        assert!(press(KeyCode::Left).is_none() && press(KeyCode::Left).is_none());
         for typed in "Sp are/".chars() {
             assert!(press(KeyCode::Char(typed)).is_none());
         }
@@ -469,6 +617,64 @@ mod tests {
         view.cursor = view.rows.len();
         view.press(KeyCode::Enter.into());
         assert!(view.new.is_some_and(|new| new.tool == Some(Tool::Agy)));
+    }
+
+    fn lab(at: usize) -> View {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.click(Hit::Filter(Some(Tool::Colab)));
+        view.cursor = at;
+        view
+    }
+
+    #[test]
+    fn colab_has_its_own_tab_only() {
+        let mut view = lab(0);
+        assert_eq!(view.rows.len(), 3);
+        view.click(Hit::Filter(None));
+        assert!(view.rows.iter().all(|dish| dish.account.tool != Tool::Colab));
+        view.status.accounts.retain(|account| account.tool != Tool::Colab);
+        assert!(!view.tools().contains(&Tool::Colab));
+    }
+
+    #[test]
+    fn enter_picks_the_colab_account_agents_use_and_starts_nothing() {
+        let mut view = lab(1);
+        assert_eq!(view.picked, "main");
+        assert!(view.press(KeyCode::Enter.into()).is_none() && view.picked == "home");
+        view.press(KeyCode::Down.into());
+        view.press(KeyCode::Enter.into());
+        assert!(view.picked == "spare" && view.said.is_some_and(|said| said.contains("no units")));
+    }
+
+    #[test]
+    fn shift_tab_takes_the_next_gpu_on_the_colab_tab_only() {
+        let mut view = lab(0);
+        let mode = view.mode;
+        view.press(KeyCode::BackTab.into());
+        assert_eq!((view.gpu.as_str(), view.mode), ("L4", mode));
+        view.click(Hit::Filter(None));
+        view.press(KeyCode::BackTab.into());
+        assert!(view.gpu == "L4" && view.mode != mode);
+    }
+
+    #[test]
+    fn a_digit_follows_the_order_on_top_from_any_tab() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.click(Hit::Filter(Some(Tool::Agy)));
+        assert!(matches!(view.press(KeyCode::Char('1').into()), Some(End::Start(lab)) if lab.title() == "codex lab"));
+        assert!(view.press(KeyCode::Char('2').into()).is_none() && view.said.is_some());
+        assert!(matches!(view.press(KeyCode::Char('2').into()), Some(End::Start(night)) if night.name == "night"));
+        view.press(KeyCode::Char('9').into());
+        assert_eq!(view.query, "9");
+    }
+
+    #[test]
+    fn a_machine_stops_on_the_second_delete() {
+        let mut view = lab(0);
+        assert!(view.press(KeyCode::Delete.into()).is_none() && view.said.is_some());
+        view.press(KeyCode::Up.into());
+        assert!(view.press(KeyCode::Delete.into()).is_none());
+        assert!(matches!(view.press(KeyCode::Delete.into()), Some(End::Stop(_))));
     }
 
     #[test]

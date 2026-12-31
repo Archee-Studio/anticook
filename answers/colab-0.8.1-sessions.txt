@@ -1,0 +1,2 @@
+[cook] gpu-a100-s-made-up | Hardware: A100 | Shape: Standard | Variant: GPU
+[?] m-s-made-up | Hardware: CPU | Shape: Standard | Variant: DEFAULT

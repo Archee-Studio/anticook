@@ -18,6 +18,7 @@ use crate::{
 pub(crate) mod agy;
 mod claude;
 mod codex;
+pub mod colab;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trouble(pub String);
@@ -54,7 +55,7 @@ pub struct Home {
     pub tool: Tool,
     pub name: String,
     pub path: Option<PathBuf>,
-    pub known: Option<(String, String)>,
+    pub known: Option<(String, Option<String>)>,
 }
 
 impl Home {
@@ -65,7 +66,11 @@ impl Home {
     pub fn remember(&mut self, account: &Account) {
         let today = |at: Timestamp| at.as_second() / 86_400;
         let fresh = today(account.read_at) == today(Timestamp::now());
-        self.known = account.email.clone().zip(account.plan.clone()).filter(|_| fresh);
+        self.known = account
+            .email
+            .clone()
+            .filter(|_| fresh && (account.plan.is_some() || self.tool == Tool::Colab))
+            .map(|email| (email, account.plan.clone()));
     }
 
     pub fn title(&self) -> String {
@@ -81,6 +86,9 @@ impl Home {
     }
 
     fn build(&self, wall: bool) -> Result<Command, Trouble> {
+        if self.tool == Tool::Colab {
+            return colab::build(self, "colab");
+        }
         let program =
             find(self.tool.name()).ok_or_else(|| Trouble(format!("{} is not installed", self.tool.name())))?;
         let apart = self.tool == Tool::Agy && self.path.is_some();
@@ -88,7 +96,7 @@ impl Home {
         let folder = match self.tool {
             Tool::Claude => "CLAUDE_CONFIG_DIR",
             Tool::Codex => "CODEX_HOME",
-            Tool::Agy => {
+            Tool::Agy | Tool::Colab => {
                 if let Some(path) = &self.path {
                     let mut folder = OsString::from("--gemini_dir=");
                     folder.push(path);
@@ -111,6 +119,7 @@ impl Home {
             (Tool::Codex, Mode::Auto) => &["--approve-for-me"],
             (Tool::Agy, Mode::Auto) => &["--mode", "auto"],
             (Tool::Codex, Mode::Yolo) => &["--dangerously-bypass-approvals-and-sandbox"],
+            (Tool::Colab, _) => &[],
             (_, Mode::Yolo) => &["--dangerously-skip-permissions"],
         });
         command.args(rest);
@@ -118,6 +127,9 @@ impl Home {
     }
 
     pub fn login(&self) -> Result<Command, Trouble> {
+        if self.tool == Tool::Colab {
+            return colab::login(self);
+        }
         let mut command = self.command()?;
         command.args(if self.tool == Tool::Claude { &["auth", "login"][..] } else { &["login"] });
         Ok(command)
@@ -129,9 +141,12 @@ impl Home {
             Tool::Claude => claude::read(self, shell, &mut account),
             Tool::Codex => codex::read(self, shell, &mut account),
             Tool::Agy => agy::read(self, shell, &mut account),
+            Tool::Colab => colab::read(self, shell, &mut account),
         };
         (account.reading, account.read_at) = (false, Timestamp::now());
-        match quota.and_then(|quota| if account.signed_in { sound(quota) } else { Ok(quota) }) {
+        match quota
+            .and_then(|quota| if account.signed_in && self.tool != Tool::Colab { sound(quota) } else { Ok(quota) })
+        {
             Ok(quota) => account.quota = quota,
             Err(trouble) => account.trouble = Some(trouble.0),
         }
@@ -168,6 +183,7 @@ fn signs(tool: Tool) -> &'static [&'static str] {
         Tool::Claude => &[".claude.json"],
         Tool::Codex => &["config.toml", "auth.json"],
         Tool::Agy => &["antigravity-cli"],
+        Tool::Colab => &["sessions.json"],
     }
 }
 
@@ -230,6 +246,7 @@ mod tests {
             Tool::Claude => claude::parse(answer, now),
             Tool::Codex => codex::parse(answer, now),
             Tool::Agy => agy::parse(answer, now),
+            Tool::Colab => Ok(Quota::default()),
         }?;
         sound(quota)
     }
@@ -393,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_mode_becomes_the_flags_of_its_tool() {
-        for tool in Tool::ALL {
+        for tool in Tool::ALL.into_iter().filter(|tool| *tool != Tool::Colab) {
             let Ok(command) =
                 (Home { tool, name: "main".into(), path: None, known: None }).start(Mode::Yolo, &["hi".into()])
             else {

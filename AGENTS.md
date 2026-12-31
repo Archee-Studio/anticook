@@ -1,6 +1,6 @@
 # anticook
 
-`cook` lists a person's Claude Code, Codex and Antigravity accounts, puts the quota that goes stale first on top, and starts the real tool on it.
+`cook` lists a person's Claude Code, Codex, Antigravity and Colab accounts, puts the quota that goes stale first on top, and starts the real tool on it.
 
 We build the agents that build the machines that build the world, so that more people get to build and more places get the pump. Its part: nobody's paid work expires unused.
 
@@ -8,7 +8,9 @@ We build the agents that build the machines that build the world, so that more p
 
 | Path | Holds |
 | --- | --- |
-| `src/quota.rs` | the one shape every tool's quota takes, and what `cook status --json` will print |
+| `src/quota.rs` | the one shape every tool's quota takes |
+| `src/report.rs` | `cook status --json` |
+| `src/skill.md` | `cook --skill`, the page an agent reads |
 | `src/tools` | one file per tool: its folders, its questions, its flags, and its answer turned into `Quota` |
 | `src/shell.rs` | runs a tool, gives up in time, and leaves nothing running |
 | `src/news.rs` | public resets and the forecast |
@@ -17,8 +19,10 @@ We build the agents that build the machines that build the world, so that more p
 | `answers` | a real answer of each tool with the numbers changed, named by version |
 | `src/burn.rs` | what goes first, and why |
 | `src/screen/mod.rs` | keys, mouse and the loop |
+| `src/screen/advice.rs` | what the page tells you to do: the orders on top and the notes on the chosen account |
 | `src/screen/page.rs` | the page |
-| `src/screen/shade.rs` | the colors, and fewer colors for older terminals |
+| `src/screen/theme.rs` | asks the terminal if it is light or dark |
+| `src/screen/shade.rs` | the colors, their light twins, and fewer colors for older terminals |
 | `src/screen/font.rs` | whether this computer can show Nerd Font icons |
 | `src/mock.rs`, `mock` | made-up accounts in the same shape, moved to the current time |
 | `src/login.rs` | makes a folder for a new account and opens the tool's own login, away from the others |
@@ -41,9 +45,10 @@ Only `src/tools` knows what a tool prints. When one changes its answer, save the
 ## Rules
 
 - Run the unmodified tools. Never read, copy, store or send a login.
+- One Colab account is picked at a time, and only the person changes it on the screen. No flag, no switch when it is empty.
 - Never spend a banked reset, sign in, or turn on yolo unless the person asks for it.
 - A number we could not read is shown as unknown. Never guess one.
-- Crimson is quota that goes to waste, `COOKED`, and yolo. Resets are steel. There is no other color.
+- Crimson is quota that goes to waste, `COOKED`, and yolo. Resets are steel, Colab is amber. There is no other color.
 - Nothing stands between a person and the list: it draws at once, and numbers fill in as they come.
 - Nothing moves when a person chooses another row or tool. A test holds that.
 - Without a Nerd Font the screen is plain ASCII. A test holds that.

@@ -130,7 +130,7 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
             account.email = who(home, shell);
             let known = home.known.as_ref().filter(|(email, _)| Some(email) == account.email.as_ref());
             account.plan = match known {
-                Some((_, plan)) => Some(plan.clone()),
+                Some((_, plan)) => plan.clone(),
                 None => account.email.as_ref().and_then(|_| plan(home, shell)),
             };
         });

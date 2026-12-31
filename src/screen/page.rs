@@ -7,12 +7,13 @@ use ratatui::{
 
 use super::{
     Hit, View,
+    advice::{ahead, notes, orders, twin, verdict},
     font::Font,
-    shade::{ASH, BONE, CRIMSON, FAINT, GROUND, LIGHT, RAISED, STEEL, STONE},
+    shade::{AMBER, ASH, BONE, CRIMSON, FAINT, GROUND, LIGHT, RAISED, STEEL, STONE},
 };
 use crate::{
     burn::{Plate, State},
-    quota::{Tool, WEEK, local, masked, minutes, span},
+    quota::{GPUS, Tool, Units, WEEK, local, masked, minutes, span},
     tools::Mode,
 };
 
@@ -22,6 +23,7 @@ struct Pen<'a> {
     buf: &'a mut Buffer,
     font: Font,
     beat: f64,
+    alive: bool,
     hits: Hits,
 }
 
@@ -116,6 +118,11 @@ impl Pen<'_> {
         end
     }
 
+    fn pop(&self, at: u16, y: u16, dot: &'static str) -> &'static str {
+        let wave = (self.beat * 1.6 - f64::from(at) * 0.45 + f64::from(y)).sin();
+        if self.font == Font::Rich && self.alive && wave > 0.8 { "•" } else { dot }
+    }
+
     fn dots(&mut self, area: Rect, plate: Option<&Plate>, reading: bool) {
         let (full, bare, now) = self.rich(("●", "·", "┃"), ("#", ".", "|"));
         let wide = area.width;
@@ -138,116 +145,144 @@ impl Pen<'_> {
             } else if at < stale || plate.state == State::Cooked {
                 self.put(x, area.y, bare, STONE);
             } else {
-                let wave = (self.beat * 1.6 - f64::from(at) * 0.45 + f64::from(area.y)).sin();
-                let small = self.font == Font::Rich && plate.hurry && wave > 0.8;
-                self.put(x, area.y, if small { "•" } else { full }, if plate.hurry { CRIMSON } else { LIGHT });
+                let dot = if plate.hurry { self.pop(at, area.y, full) } else { full };
+                self.put(x, area.y, dot, if plate.hurry { CRIMSON } else { LIGHT });
             }
         }
     }
+
+    fn fuse(&mut self, area: Rect, marks: &[(i64, Color)]) {
+        let (full, bare) = self.rich(("●", "·"), ("#", "."));
+        let spot = |at: i64| share(100.0 * at as f64 / WEEK as f64, area.width.saturating_sub(1));
+        for at in 0..area.width {
+            self.put(area.x + at, area.y, bare, FAINT);
+        }
+        let hot = marks.iter().filter(|(_, color)| ![STONE, LIGHT].contains(color)).min_by_key(|(at, _)| *at);
+        if let Some((end, color)) = hot.filter(|_| self.alive && self.font == Font::Rich) {
+            let end = spot(*end);
+            let head = (self.beat * 9.0) % f64::from(end + 12);
+            for at in (0..end).filter(|at| (0.0..3.0).contains(&(head - f64::from(*at)))) {
+                self.put(area.x + at, area.y, "•", *color);
+            }
+        }
+        for (at, color) in marks {
+            self.put(area.x + spot(*at), area.y, full, *color);
+        }
+    }
+
+    fn now(&mut self, area: Rect, time: f64, taken: u16) {
+        let text = self.rich("now →", "now >");
+        let at = share(time, area.width).min(area.width.saturating_sub(5));
+        if at > taken + 1 && area.width > 5 {
+            self.put(area.x + at, area.y, text, STONE);
+        }
+    }
+
+    fn tank(&mut self, area: Rect, units: &Units, most: f64) {
+        let (full, bare) = self.rich(("●", "·"), ("#", "."));
+        let left = share(100.0 * units.left / most.max(1.0), area.width);
+        for at in 0..area.width {
+            let on = at < left;
+            let dot = if units.on > 0 { self.pop(at, area.y, full) } else { full };
+            self.put(area.x + at, area.y, if on { dot } else { bare }, if on { AMBER } else { FAINT });
+        }
+    }
+
+    fn chips(&mut self, x: u16, y: u16, stops: &[Tool], on: Option<Tool>) -> u16 {
+        let (left, right) = self.rich(("←", "→"), ("<", ">"));
+        let mut at = self.put(x, y, left, BONE) + 1;
+        for tool in stops {
+            at = self.tab(at, y, tool.name(), (on == Some(*tool)).then_some((GROUND, BONE)), Hit::Tool(*tool));
+        }
+        self.put(at + 1, y, right, BONE)
+    }
 }
 
-fn verdict(view: &View) -> (&'static str, Color) {
-    match view.all.iter().any(|dish| dish.state == State::Cook) {
-        true => ("LET IT COOK", LIGHT),
-        false if view.all.is_empty() => ("NO ACCOUNTS YET", LIGHT),
-        false if view.all.iter().any(|dish| dish.state == State::Reading) => ("READING", LIGHT),
-        false if view.all.iter().all(|dish| dish.state != State::Cooked) => ("NOTHING TO COOK", LIGHT),
-        false => ("WE'RE COOKED", CRIMSON),
-    }
-}
-
-fn orders(view: &View) -> Vec<(String, Color)> {
-    let mut lines = Vec::new();
-    if let Some(dish) = view.all.iter().filter(|dish| dish.hurry).max_by(|a, b| a.waste().total_cmp(&b.waste())) {
-        let first = view.all.iter().find(|dish| dish.hurry && !dish.pinned).unwrap_or(dish);
-        lines.push((format!("{}: {}", first.name(), first.why), BONE));
-    }
-    if let Some((dish, bank)) =
-        view.all.iter().find_map(|dish| dish.bank.filter(|bank| bank.now).map(|bank| (dish, bank)))
-    {
-        let until = bank.minutes.map_or("any time".into(), |at| format!("within {}", span(at)));
-        lines.push((format!("{}: use the banked reset {until}", dish.name()), STEEL));
-    }
-    if lines.is_empty() {
-        let line = match view.all.first() {
-            Some(dish) if dish.state == State::Cooked => format!(
-                "{} is first, back in {}",
-                dish.name(),
-                span(dish.plate.as_ref().map_or(0, |plate| plate.minutes))
-            ),
-            Some(dish) if dish.state == State::Cook => "no hurry, nothing goes to waste soon".into(),
-            Some(dish) if dish.state == State::Reading => "asking every account for its quota".into(),
-            Some(dish) => format!("{}: {}", dish.name(), dish.why),
-            None => "install and sign in to Claude Code, Codex or Antigravity".into(),
-        };
-        lines.push((line, BONE));
-    }
-    lines
-}
-
-fn outlook(view: &View, tool: Tool, room: usize) -> (String, f64) {
+fn outlook(view: &View, tool: Tool, room: usize) -> (String, bool) {
     let pick = |long: String, short: String| if long.chars().count() <= room { long } else { short };
+    if tool == Tool::Colab {
+        let units = || view.labs().filter_map(|dish| dish.account.units.as_ref());
+        let (on, left): (usize, f64) = (units().map(|units| units.on).sum(), units().map(|units| units.left).sum());
+        return if on > 0 { (format!("{on} on"), true) } else { (format!("{left:.0} units"), false) };
+    }
     let (news, now) = (&view.status.news, view.status.at);
     if news.read_at.is_none() && view.waiting {
-        return ("asking".into(), 0.0);
+        return ("asking".into(), false);
     }
     if let Some(at) =
         news.resets.iter().filter(|reset| reset.tool == tool && reset.at > now).map(|reset| reset.at).min()
     {
         let left = span(minutes(now, at));
-        return (pick(format!("resets {}, {left}", local(at)), format!("resets in {left}")), 1.0);
+        return (
+            pick(format!("resets {}, {left}", local(at)), pick(format!("resets in {left}"), format!("in {left}"))),
+            true,
+        );
     }
     if let Some(odds) = news.odds.iter().find(|odds| odds.tool == tool) {
-        return (format!("{:.0}% chance today", odds.day * 100.0), odds.day);
+        return (
+            pick(format!("{:.0}% chance today", odds.day * 100.0), format!("{:.0}% today", odds.day * 100.0)),
+            true,
+        );
     }
     match news.past.iter().find(|past| past.tool == tool) {
         Some(past) => {
             let ago = minutes(past.last, now) / 1440;
-            let short = format!("last {ago}d ago");
-            (past.every_days.map_or(short.clone(), |days| pick(format!("{short}, every ~{days}d"), short.clone())), 0.0)
+            let short = pick(format!("last {ago}d ago"), format!("{ago}d ago"));
+            (
+                past.every_days.map_or(short.clone(), |days| pick(format!("{short}, every ~{days}d"), short.clone())),
+                false,
+            )
         }
-        None if news.offline => ("offline".into(), 0.0),
-        None => ("no news".into(), 0.0),
+        None if news.offline => ("offline".into(), false),
+        None => ("no news".into(), false),
     }
 }
 
 fn head(pen: &mut Pen, area: Rect, view: &View) {
     let (title, color) = verdict(view);
-    pen.bold(area.x + 2, area.y, title, color);
-    let width = area.width as usize - 4;
-    for (y, (line, color)) in (area.y + 1..area.bottom()).zip(orders(view)) {
-        let line = fit(&line, width);
-        pen.clear(Rect::new(area.x + 1, y, line.chars().count() as u16 + 2, 1), GROUND);
-        pen.put(area.x + 2, y, &line, color);
+    let x = area.x + 2;
+    pen.bold(x, area.y, title, color);
+    let orders = orders(view);
+    let wide = orders.iter().map(|order| order.does.chars().count()).max().unwrap_or(0) as u16;
+    for ((at, order), y) in orders.iter().enumerate().zip(area.y + 1..area.bottom()) {
+        let mut start = x;
+        if order.open.is_some() {
+            let key = pen.rich(format!(" {} ", at + 1), format!("[{}]", at + 1));
+            pen.style(x, y, &key, Style::new().fg(LIGHT).bg(pen.rich(RAISED, GROUND)).add_modifier(Modifier::BOLD));
+            pen.bold(x + 4, y, &order.does, LIGHT);
+            pen.hits.push((Rect::new(x, y, 4 + wide, 1), Hit::Order(at)));
+            start = x + 4 + wide + 2;
+        }
+        pen.put(start, y, &fit(&order.why, area.right().saturating_sub(start) as usize), order.color);
     }
 }
 
 fn radar(pen: &mut Pen, area: Rect, view: &View) {
-    let stops = [None, Some(Tool::Claude), Some(Tool::Codex), Some(Tool::Agy)];
-    let columns: [Rect; 4] =
-        Layout::horizontal([Constraint::Length(17), Constraint::Fill(1), Constraint::Fill(1), Constraint::Fill(1)])
-            .areas(Rect { x: area.x + 1, width: area.width - 1, ..area });
-    for (stop, column) in stops.into_iter().zip(columns) {
-        let on = (view.filter == stop).then_some((GROUND, BONE));
+    let stops: Vec<_> = [None].into_iter().chain(view.tools().into_iter().map(Some)).collect();
+    let narrow = Constraint::Length(if area.width >= 100 { 17 } else { 13 });
+    let sizes =
+        stops.iter().map(|stop| if matches!(stop, None | Some(Tool::Colab)) { narrow } else { Constraint::Fill(1) });
+    let columns = Layout::horizontal(sizes).split(Rect { x: area.x + 1, width: area.width - 1, ..area });
+    for (stop, column) in stops.into_iter().zip(columns.iter().copied()) {
+        let hot = if stop == Some(Tool::Colab) { AMBER } else { STEEL };
+        let on = (view.filter == stop).then_some((GROUND, if stop == Some(Tool::Colab) { AMBER } else { BONE }));
         pen.tab(column.x, column.y, stop.map_or("all", Tool::name), on, Hit::Filter(stop));
         let room = column.width.saturating_sub(2) as usize;
         let Some(tool) = stop else {
-            let count = view.all.len();
+            let count = view.agents().count();
             pen.put(
                 column.x + 1,
                 column.y + 1,
                 &format!("{count} account{}", if count == 1 { "" } else { "s" }),
                 STONE,
             );
+            pen.put(column.x + 1, column.y + 2, "next 7 days", ASH);
             continue;
         };
-        let (text, chance) = outlook(view, tool, room);
-        pen.put(column.x + 1, column.y + 1, &fit(&text, room), if chance > 0.0 { STEEL } else { STONE });
-        for at in 0..room.saturating_sub(1) as u16 {
-            let lit = f64::from(at) < chance * (room - 1) as f64;
-            let mark = if lit { pen.rich("●", "#") } else { pen.rich("·", ".") };
-            pen.put(column.x + 1 + at, column.y + 2, mark, if lit { STEEL } else { FAINT });
-        }
+        let (text, lit) = outlook(view, tool, room);
+        pen.put(column.x + 1, column.y + 1, &fit(&text, room), if lit { hot } else { STONE });
+        let line = Rect { x: column.x + 1, y: column.y + 2, width: room.saturating_sub(1) as u16, height: 1 };
+        pen.fuse(line, &ahead(view, tool));
     }
 }
 
@@ -255,10 +290,17 @@ fn legend(pen: &mut Pen, area: Rect, view: &View) {
     let columns = Columns::of(area, view);
     let y = area.y;
     pen.put(columns.name, y, "account", ASH);
-    pen.put(columns.bar.x, y, "used", ASH);
-    pen.right(columns.bar.right(), y, "wasted", ASH);
-    pen.put(columns.reset, y, "until", ASH);
-    pen.put(columns.bank, y, "bank", ASH);
+    let lab = view.filter == Some(Tool::Colab);
+    let [left, right, until, bank] =
+        if lab { ["left", "units", "lasts", "rate"] } else { ["used", "wasted", "until", "bank"] };
+    pen.put(columns.bar.x, y, left, ASH);
+    let middle = "at this pace";
+    if !lab && columns.bar.width >= 36 {
+        pen.put(columns.bar.x + (columns.bar.width - middle.len() as u16) / 2, y, middle, ASH);
+    }
+    pen.right(if lab { columns.waste } else { columns.bar.right() }, y, right, ASH);
+    pen.put(columns.reset, y, until, ASH);
+    pen.put(columns.bank, y, bank, ASH);
 }
 
 fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
@@ -267,10 +309,12 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
         pen.put(columns.name, area.y, "nothing matches; Esc clears the search", STONE);
     }
     let thick = pitch.min(2);
-    let first = (view.cursor + 1).saturating_sub(((area.height + pitch - thick) / pitch) as usize);
+    let last = if view.on_new() { 1 } else { thick };
+    let first = (view.cursor + 1).saturating_sub(((area.height + pitch - last) / pitch) as usize);
     let tops = (area.y..(area.bottom() + 1).saturating_sub(thick)).step_by(pitch.into());
-    if let Some(y) = tops.clone().nth(view.rows.len().saturating_sub(first)).filter(|_| view.query.is_empty()) {
-        new(pen, Rect { y, height: thick, ..area }, &columns, view);
+    let y = area.y + view.rows.len().saturating_sub(first) as u16 * pitch;
+    if y < area.bottom() && view.query.is_empty() {
+        new(pen, Rect { y, height: thick.min(area.bottom() - y), ..area }, &columns, view);
     }
     for ((at, dish), y) in view.rows.iter().enumerate().skip(first).zip(tops) {
         let row = Rect::new(area.x, y, area.width, thick);
@@ -292,23 +336,59 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
         };
         pen.put(columns.name, y, dish.account.tool.name(), STONE);
         pen.bold(columns.name + 7, y, &fit(&dish.account.name, columns.long), ink);
-        let note = if dish.spare {
+        let units = dish.account.units.as_ref().filter(|_| dish.account.signed_in);
+        let picked = dish.account.tool == Tool::Colab && dish.account.name == view.picked;
+        let note = if picked {
+            "picked"
+        } else if dish.spare {
             "others"
         } else if dish.pinned {
             "last"
         } else {
             ""
         };
-        pen.put(columns.note, y, note, STONE);
+        pen.put(columns.note, y, note, if picked { AMBER } else { STONE });
         let plate = dish.plate.as_ref();
-        pen.dots(Rect { y, height: 1, ..columns.bar }, plate, dish.account.reading);
+        let bar = Rect { y, height: 1, ..columns.bar };
+        match units {
+            Some(units) => {
+                let all = view.labs().filter_map(|dish| dish.account.units.as_ref());
+                pen.tank(
+                    Rect { width: bar.width.saturating_sub(1), ..bar },
+                    units,
+                    all.map(|units| units.left).fold(0.0, f64::max),
+                );
+            }
+            _ => pen.dots(bar, plate, dish.account.reading),
+        }
         if thick > 1 {
             let plan = dish.account.plan.as_deref().unwrap_or_default();
             pen.put(columns.name + 7, y + 1, &fit(plan, columns.long + 8), ASH);
             let who = dish.account.email.as_deref().map(masked).unwrap_or_default();
             pen.put(columns.bar.x, y + 1, &fit(&who, columns.bar.width.into()), ASH);
-            let when = plate.map(|plate| local(view.status.at + SignedDuration::from_mins(plate.minutes)));
+            let ends = plate.map(|plate| plate.minutes).or(units.and_then(Units::lasts).filter(|at| *at < WEEK));
+            let when = ends.map(|at| local(view.status.at + SignedDuration::from_mins(at)));
+            if chosen && plate.is_some_and(|plate| plate.state == State::Cook) {
+                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time), who.chars().count() as u16);
+            }
             pen.put(columns.reset, y + 1, &when.unwrap_or_default(), ASH);
+        }
+        if let Some(units) = units {
+            pen.right(columns.waste, y, &format!("{:.0}", units.left), if chosen { LIGHT } else { STONE });
+            pen.put(
+                columns.reset,
+                y,
+                &units.lasts().map_or("-".into(), span),
+                if dish.state == State::On { ink } else { STONE },
+            );
+            let rate = if units.rate > 0.0 { format!("{:.1}", units.rate) } else { String::new() };
+            pen.put(columns.bank, y, &rate, AMBER);
+            let kinds = units.kinds();
+            let on = dish.state == State::On && !units.machines.is_empty();
+            let word = if on { fit(&kinds, 8) } else { dish.state.text().into() };
+            let (word, color) = (&word, [AMBER, LIGHT, CRIMSON][(dish.state as usize).min(2)]);
+            pen.bold(columns.state + 2, y, word, color);
+            continue;
         }
         let waste =
             plate.filter(|_| live).and_then(|plate| plate.waste).map_or("-".into(), |waste| format!("{waste:.0}%"));
@@ -353,80 +433,65 @@ fn new(pen: &mut Pen, row: Rect, columns: &Columns, view: &View) {
     pen.put(columns.name, row.y, "+", LIGHT);
     let at = pen.bold(columns.name + 7, row.y, &new.name, LIGHT);
     pen.put(at, row.y, "_", if new.tool.is_some() { CRIMSON } else { ASH });
-    let mut at = columns.bar.x.max(at + 3);
-    for tool in Tool::ALL {
-        at = pen.tab(at, row.y, tool.name(), (new.tool == Some(tool)).then_some((GROUND, BONE)), Hit::Tool(tool));
+    if new.name.is_empty() {
+        pen.put(at + 1, row.y, "type a name", ASH);
     }
+    let end = if new.name.is_empty() { at + 12 } else { at };
+    let at = pen.chips(columns.bar.x.max(end + 3), row.y, &view.tools(), new.tool);
     let folder = new.tool.filter(|_| !new.name.is_empty()).map(|tool| format!("~/{}{}", tool.folder(), new.name));
     pen.put(at + 2, row.y, &folder.unwrap_or_default(), ASH);
 }
 
-fn details(pen: &mut Pen, area: Rect, view: &View) {
+fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     let Some(dish) = view.chosen() else { return };
     let (account, now) = (&dish.account, view.status.at);
-    let x = area.x + 2;
-    let end = pen.bold(x, area.y, &dish.name(), LIGHT);
-    pen.put(end + 2, area.y, &fit(&dish.why, (area.right().saturating_sub(end + 18)) as usize), BONE);
+    let columns = Columns::of(area, view);
+    let end = pen.bold(columns.name, area.y, &dish.name(), LIGHT);
+    let new = match &dish.plate {
+        Some(plate) => dish.state == State::Cook && plate.empty_in.is_some(),
+        None => matches!(dish.state, State::Unread | State::Reading),
+    };
+    let why = if new { dish.why.as_str() } else { "" };
+    let end = pen.put(end + 2, area.y, &fit(why, area.right().saturating_sub(end + 4) as usize), BONE);
     let read =
         if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
-    pen.right(area.right() - 1, area.y, &read, if account.trouble.is_some() { CRIMSON } else { ASH });
-    let half = area.width * 11 / 20;
-    let mut windows = Vec::new();
-    for pool in &account.quota.pools {
-        for window in &pool.windows {
-            let long = window.minutes >= WEEK;
-            let name = match (pool.name.as_str(), long) {
-                ("all", true) => "week".into(),
-                ("all", false) | (_, false) => "5 hours".into(),
-                (name, true) => name.to_owned(),
-            };
-            windows.push((name, window));
-        }
-    }
-    for (y, (name, window)) in (area.y + 1..area.bottom()).zip(&windows) {
-        pen.put(x, y, name, STONE);
-        let bar = half.saturating_sub(34).clamp(6, 60);
-        for at in 0..bar {
-            let on = at < share(window.used, bar);
-            let mark = if on { pen.rich("●", "#") } else { pen.rich("·", ".") };
-            pen.put(x + 9 + at, y, mark, if on { STONE } else { FAINT });
-        }
-        pen.right(x + bar + 14, y, &format!("{:.0}%", window.used), BONE);
-        pen.put(x + bar + 16, y, &local(window.resets_at), STONE);
-    }
-    if windows.is_empty() {
-        pen.put(x, area.y + 1, "no quota to show", ASH);
-    }
-    let login = match (account.signed_in, account.login_until) {
-        _ if account.reading && account.quota.pools.is_empty() => "-".into(),
-        (false, _) => "signed out".into(),
-        (true, Some(at)) => format!("{} left", span(minutes(now, at))),
-        (true, None) => "signed in".into(),
-    };
-    let bank = match (dish.bank, dish.bank.and_then(|bank| bank.minutes)) {
-        (Some(bank), Some(at)) => {
-            format!("{} reset{}, use within {}", bank.count, if bank.count == 1 { "" } else { "s" }, span(at))
-        }
-        (Some(bank), None) => format!("{} reset{}", bank.count, if bank.count == 1 { "" } else { "s" }),
-        _ => "none".into(),
-    };
-    let unsaid = || if account.reading { "-" } else { "the tool does not say" }.to_owned();
+    let plan = account.plan.clone().or_else(|| twin(view, account, Tool::Agy)?.plan.clone());
     let facts = [
-        ("email", account.email.as_deref().map_or_else(unsaid, masked)),
-        ("plan", account.plan.clone().unwrap_or_else(unsaid)),
-        ("login", login),
-        ("bank", bank),
+        account.email.as_deref().map(masked).filter(|_| thin),
+        plan.filter(|_| thin || account.tool == Tool::Colab),
+        account.login_until.filter(|_| account.signed_in).map(|at| format!("login {} left", span(minutes(now, at)))),
+        Some(read),
     ];
-    let x = area.x + half;
-    for (y, (name, text)) in (area.y + 1..area.bottom()).zip(facts) {
-        pen.put(x, y, name, STONE);
-        pen.put(x + 7, y, &fit(&text, area.right().saturating_sub(x + 8) as usize), BONE);
+    let mut at = area.right() - 1;
+    for (part, fact) in facts.into_iter().rev().flatten().enumerate() {
+        let start = at.saturating_sub(fact.chars().count() as u16);
+        if start < end + 3 {
+            break;
+        }
+        pen.put(start, area.y, &fact, if part == 0 && account.trouble.is_some() { CRIMSON } else { ASH });
+        at = start.saturating_sub(3);
+    }
+    for (y, note) in (area.y + 1..area.bottom()).zip(notes(view, dish)) {
+        let name = columns.bar.x.saturating_sub(columns.name + 1) as usize;
+        pen.put(columns.name, y, &fit(&note.name, name), STONE);
+        let mut x = columns.bar.x;
+        if let Some(bar) = &note.bar {
+            let (full, bare) = pen.rich(("●", "·"), ("#", "."));
+            let on = share(bar.share, columns.bar.width).max(u16::from(bar.share > 0.0));
+            for at in 0..columns.bar.width {
+                let dot = if bar.alive { pen.pop(at, y, full) } else { full };
+                pen.put(x + at, y, if at < on { dot } else { bare }, if at < on { bar.color } else { FAINT });
+            }
+            x = columns.bar.right() + 2;
+        }
+        pen.put(x, y, &fit(&note.text, area.right().saturating_sub(x) as usize), BONE);
     }
 }
 
 fn foot(pen: &mut Pen, area: Rect, view: &View) {
     let y = area.y;
-    let modes = area.right().saturating_sub(23);
+    let lab = view.filter == Some(Tool::Colab);
+    let modes = area.right().saturating_sub(if lab { 37 } else { 23 });
     if let Some(said) = &view.said {
         pen.bold(area.x + 2, y, &fit(said, area.width.saturating_sub(4) as usize), LIGHT);
         return;
@@ -437,11 +502,15 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
         let enter = match view.chosen() {
             None => "add",
             Some(dish) if dish.state == State::Out => "sign in",
+            Some(dish) if dish.account.tool == Tool::Colab => "pick",
             Some(_) => "cook",
         };
         let keys = match &view.new {
             Some(new) if new.tool.is_none() => [(left, "choose a tool"), ("type", "name"), ("Esc", "back"), ("", "")],
             Some(_) => [(left, "tool"), ("type", "name"), ("Enter", "sign in"), ("Esc", "back")],
+            None if view.chosen().is_some_and(|dish| dish.state == State::On) => {
+                [(up, "account"), (left, "tool"), ("Enter", enter), ("Delete", "stop it")]
+            }
             None => [(up, "account"), (left, "tool"), ("Enter", enter), ("type", "search")],
         };
         for (key, does) in keys {
@@ -457,6 +526,12 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
         pen.put(at, y, "_", CRIMSON);
     }
     let at = pen.put(modes, y, "Shift+Tab", BONE) + 1;
+    if lab {
+        GPUS.into_iter().enumerate().fold(at, |at, (which, gpu)| {
+            pen.tab(at, y, gpu, (gpu == view.gpu).then_some((GROUND, AMBER)), Hit::Gpu(which))
+        });
+        return;
+    }
     let auto = (view.mode == Mode::Auto).then_some((GROUND, BONE));
     let at = pen.tab(at, y, "auto", auto, Hit::Mode(Mode::Auto));
     pen.tab(at, y, "yolo", (view.mode == Mode::Yolo).then_some((LIGHT, CRIMSON)), Hit::Mode(Mode::Yolo));
@@ -470,9 +545,17 @@ fn roomy(area: Rect, rows: u16) -> bool {
     area.height >= rows.min(5) + 17
 }
 
+fn tall(rows: u16, pitch: u16) -> u16 {
+    rows.saturating_mul(pitch).saturating_sub(pitch - 1)
+}
+
 fn pitch(area: Rect, rows: u16) -> u16 {
     let free = area.height.saturating_sub(17);
-    (2..=3).rev().find(|pitch| rows.saturating_mul(*pitch) <= free + pitch / 3).unwrap_or(1)
+    match rows {
+        _ if tall(rows, 3) <= free => 3,
+        _ if tall(rows, 2) <= free + 2 => 2,
+        _ => 1,
+    }
 }
 
 fn room(area: Rect, rows: u16) -> u16 {
@@ -498,14 +581,16 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
             let chosen = at == view.cursor;
             let color = match dish.state {
                 State::Cook if dish.hurry => CRIMSON,
+                State::On => AMBER,
                 State::Cook => LIGHT,
                 State::Cooked => CRIMSON,
                 _ => STONE,
             };
+            let why = &dish.why;
             pen.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Row(at)));
             pen.put(area.x, y, if chosen { ">" } else { " " }, LIGHT);
             pen.put(area.x + 2, y, dish.state.text(), color);
-            pen.put(area.x + 10, y, &format!("{}  {}", dish.name(), dish.why), if chosen { LIGHT } else { STONE });
+            pen.put(area.x + 10, y, &format!("{}  {why}", dish.name()), if chosen { LIGHT } else { STONE });
         }
         let y = columns.y + (view.rows.len() as u16).min(columns.height.saturating_sub(1));
         if view.on_new() && !columns.is_empty() {
@@ -519,14 +604,16 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
         }
         return;
     }
-    let rows = view.all.len() as u16 + 1;
+    let rows = view.agents().count().max(view.labs().count()) as u16 + 1;
     let more = roomy(area, rows);
     let pitch = pitch(area, rows);
-    let room = room(area, rows * pitch - pitch / 3);
+    let tight = u16::from(pitch == 2 && tall(rows, 2) + 17 > area.height);
+    let room = if tight > 0 { tall(rows, 2) } else { room(area, tall(rows, pitch)) };
     let spare = area.height.saturating_sub(room + 17);
     let gap = if more { 1 + (spare / 4).min(1) } else { 0 };
-    let [_, top, _, tabs, _, line, body, _, card, _, keys, _] = Layout::vertical([
-        Constraint::Length(1),
+    let card = 5 - tight + spare.saturating_sub(4).min(2);
+    let [_, top, _, tabs, _, line, body, _, zone, _, keys, _] = Layout::vertical([
+        Constraint::Length(1 - tight),
         Constraint::Length(3),
         Constraint::Length(gap),
         Constraint::Length(3),
@@ -534,7 +621,7 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
         Constraint::Length(1),
         Constraint::Length(room),
         Constraint::Length(gap),
-        Constraint::Length(if more { 5 } else { 0 }),
+        Constraint::Length(if more { card } else { 0 }),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(spare.min(1)),
@@ -547,14 +634,14 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
     legend(pen, inner(line), view);
     list(pen, inner(body), view, pitch);
     if more {
-        details(pen, inner(card), view);
+        details(pen, inner(zone), view, pitch == 1);
     }
     foot(pen, inner(keys), view);
 }
 
 pub fn draw(buf: &mut Buffer, view: &View) -> Hits {
     let area = buf.area;
-    let mut pen = Pen { buf, font: view.font, beat: view.playing.as_secs_f64(), hits: Vec::new() };
+    let mut pen = Pen { buf, font: view.font, beat: view.playing.as_secs_f64(), alive: view.alive, hits: Vec::new() };
     page(&mut pen, area, view);
     pen.hits
 }

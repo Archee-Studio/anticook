@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+pub const GPUS: [&str; 5] = ["T4", "L4", "G4", "A100", "H100"];
 pub const WEEK: i64 = 7 * 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,16 +12,18 @@ pub enum Tool {
     Claude,
     Codex,
     Agy,
+    Colab,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Agy];
+    pub const ALL: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Agy, Tool::Colab];
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::Claude => "claude",
             Tool::Codex => "codex",
             Tool::Agy => "agy",
+            Tool::Colab => "colab",
         }
     }
 
@@ -29,12 +32,8 @@ impl Tool {
             Tool::Claude => ".claude-",
             Tool::Codex => ".codex-",
             Tool::Agy => ".gemini-",
+            Tool::Colab => ".colab-",
         }
-    }
-
-    pub fn next(self, step: isize) -> Self {
-        let at = Self::ALL.iter().position(|tool| *tool == self).unwrap_or(0) as isize;
-        Self::ALL[(at + step).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 }
 
@@ -80,6 +79,35 @@ pub struct Quota {
     pub banked: Vec<Banked>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Machine {
+    pub name: Option<String>,
+    pub id: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Units {
+    pub left: f64,
+    pub rate: f64,
+    pub on: usize,
+    #[serde(default)]
+    pub machines: Vec<Machine>,
+}
+
+impl Units {
+    pub fn lasts(&self) -> Option<i64> {
+        (self.rate > 0.0).then_some((self.left / self.rate * 60.0) as i64)
+    }
+
+    pub fn kinds(&self) -> String {
+        match &self.machines[..] {
+            [] => format!("{} machine{}", self.on, if self.on == 1 { "" } else { "s" }),
+            machines => machines.iter().map(|machine| machine.kind.as_str()).collect::<Vec<_>>().join(", "),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub tool: Tool,
@@ -93,6 +121,8 @@ pub struct Account {
     pub trouble: Option<String>,
     #[serde(default)]
     pub home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
     #[serde(skip)]
     pub hidden: bool,
     #[serde(skip)]
@@ -114,6 +144,7 @@ impl Account {
             read_at: Timestamp::UNIX_EPOCH,
             trouble: None,
             home,
+            units: None,
             hidden: false,
             reading: true,
             quota: Quota::default(),

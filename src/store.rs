@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    quota::{Status, Tool},
+    quota::{GPUS, Status, Tool},
     tools::Mode,
 };
 
@@ -20,11 +20,20 @@ pub struct Picks {
     pub last: Option<(Tool, String)>,
     pub names: BTreeMap<String, String>,
     pub hidden: BTreeSet<String>,
+    pub colab: String,
+    pub gpu: String,
 }
 
 impl Default for Picks {
     fn default() -> Self {
-        Self { mode: Mode::Auto, last: None, names: BTreeMap::new(), hidden: BTreeSet::new() }
+        Self {
+            mode: Mode::Auto,
+            last: None,
+            names: BTreeMap::new(),
+            hidden: BTreeSet::new(),
+            colab: "main".into(),
+            gpu: GPUS[0].into(),
+        }
     }
 }
 
