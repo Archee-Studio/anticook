@@ -3,7 +3,20 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-pub const GPUS: [&str; 5] = ["T4", "L4", "G4", "A100", "H100"];
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gpu {
+    pub name: &'static str,
+    pub memory: u32,
+    pub rate: f64,
+}
+
+const fn gpu(name: &'static str, memory: u32, rate: f64) -> Gpu {
+    Gpu { name, memory, rate }
+}
+
+pub const GPUS: [Gpu; 5] =
+    [gpu("T4", 16, 1.2), gpu("L4", 24, 1.9), gpu("A100", 40, 7.0), gpu("G4", 96, 12.0), gpu("H100", 80, 18.0)];
+
 pub const WEEK: i64 = 7 * 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +38,10 @@ impl Tool {
             Tool::Agy => "agy",
             Tool::Colab => "colab",
         }
+    }
+
+    pub fn title(self) -> &'static str {
+        if self == Tool::Agy { "antigravity" } else { self.name() }
     }
 
     pub fn folder(self) -> &'static str {

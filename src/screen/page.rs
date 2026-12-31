@@ -7,7 +7,7 @@ use ratatui::{
 
 use super::{
     Hit, View,
-    advice::{ahead, notes, orders, twin, verdict},
+    advice::{ahead, heading, notes, orders, twin, verdict},
     font::Font,
     shade::{AMBER, ASH, BONE, CRIMSON, FAINT, GROUND, LIGHT, RAISED, STEEL, STONE},
 };
@@ -266,7 +266,7 @@ fn radar(pen: &mut Pen, area: Rect, view: &View) {
     for (stop, column) in stops.into_iter().zip(columns.iter().copied()) {
         let hot = if stop == Some(Tool::Colab) { AMBER } else { STEEL };
         let on = (view.filter == stop).then_some((GROUND, if stop == Some(Tool::Colab) { AMBER } else { BONE }));
-        pen.tab(column.x, column.y, stop.map_or("all", Tool::name), on, Hit::Filter(stop));
+        pen.tab(column.x, column.y, stop.map_or("all", Tool::title), on, Hit::Filter(stop));
         let room = column.width.saturating_sub(2) as usize;
         let Some(tool) = stop else {
             let count = view.agents().count();
@@ -446,12 +446,7 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     let (account, now) = (&dish.account, view.status.at);
     let columns = Columns::of(area, view);
     let end = pen.bold(columns.name, area.y, &dish.name(), LIGHT);
-    let new = match &dish.plate {
-        Some(plate) => dish.state == State::Cook && plate.empty_in.is_some(),
-        None => matches!(dish.state, State::Unread | State::Reading),
-    };
-    let why = if new { dish.why.as_str() } else { "" };
-    let end = pen.put(end + 2, area.y, &fit(why, area.right().saturating_sub(end + 4) as usize), BONE);
+    let end = pen.put(end + 2, area.y, &fit(&heading(dish), area.right().saturating_sub(end + 4) as usize), BONE);
     let read =
         if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
     let plan = account.plan.clone().or_else(|| twin(view, account, Tool::Agy)?.plan.clone());
@@ -470,9 +465,18 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
         pen.put(start, area.y, &fact, if part == 0 && account.trouble.is_some() { CRIMSON } else { ASH });
         at = start.saturating_sub(3);
     }
-    for (y, note) in (area.y + 1..area.bottom()).zip(notes(view, dish)) {
+    let notes = notes(view, dish);
+    let seen = area.height.saturating_sub(1) as usize;
+    let picked = notes.iter().position(|note| note.gpu.is_some_and(|(_, picked)| picked)).unwrap_or(0);
+    for (y, note) in (area.y + 1..area.bottom()).zip(notes.iter().skip((picked + 1).saturating_sub(seen))) {
         let name = columns.bar.x.saturating_sub(columns.name + 1) as usize;
-        pen.put(columns.name, y, &fit(&note.name, name), STONE);
+        match note.gpu {
+            Some((_, true)) => pen.bold(columns.name, y, &note.name, AMBER),
+            _ => pen.put(columns.name, y, &fit(&note.name, name), STONE),
+        };
+        if let Some((at, _)) = note.gpu {
+            pen.hits.push((Rect { y, height: 1, ..area }, Hit::Gpu(at)));
+        }
         let mut x = columns.bar.x;
         if let Some(bar) = &note.bar {
             let (full, bare) = pen.rich(("●", "·"), ("#", "."));
@@ -490,7 +494,7 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
 fn foot(pen: &mut Pen, area: Rect, view: &View) {
     let y = area.y;
     let lab = view.filter == Some(Tool::Colab);
-    let modes = area.right().saturating_sub(if lab { 37 } else { 23 });
+    let modes = area.right().saturating_sub(if lab { 17 } else { 23 });
     if let Some(said) = &view.said {
         pen.bold(area.x + 2, y, &fit(said, area.width.saturating_sub(4) as usize), LIGHT);
         return;
@@ -526,9 +530,8 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
     }
     let at = pen.put(modes, y, "Shift+Tab", BONE) + 1;
     if lab {
-        GPUS.into_iter().enumerate().fold(at, |at, (which, gpu)| {
-            pen.tab(at, y, gpu, (gpu == view.gpu).then_some((GROUND, AMBER)), Hit::Gpu(which))
-        });
+        let next = GPUS.iter().position(|gpu| gpu.name == view.gpu).map_or(0, |at| (at + 1) % GPUS.len());
+        pen.tab(at, y, &view.gpu, Some((GROUND, AMBER)), Hit::Gpu(next));
         return;
     }
     let auto = (view.mode == Mode::Auto).then_some((GROUND, BONE));
@@ -611,6 +614,10 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
     let spare = area.height.saturating_sub(room + 17);
     let gap = if more { 1 + (spare / 4).min(1) } else { 0 };
     let card = 5 - tight + spare.saturating_sub(4).min(2);
+    let labs = tall(view.labs().count() as u16 + 1, pitch);
+    let lab = more && view.filter == Some(Tool::Colab);
+    let grow = if lab { (GPUS.len() as u16 + 1).saturating_sub(card).min(room.saturating_sub(labs)) } else { 0 };
+    let (room, card) = (room - grow, card + grow);
     let [_, top, _, tabs, _, line, body, _, zone, _, keys, _] = Layout::vertical([
         Constraint::Length(1 - tight),
         Constraint::Length(3),

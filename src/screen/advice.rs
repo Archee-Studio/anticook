@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     burn::{Deadline, Dish, Plate, State},
-    quota::{Account, Tool, Units, WEEK, local, minutes, span},
+    quota::{Account, GPUS, Gpu, Tool, Units, WEEK, local, minutes, span},
 };
 
 #[derive(Debug, Clone)]
@@ -29,15 +29,16 @@ pub struct Note {
     pub name: String,
     pub bar: Option<Bar>,
     pub text: String,
+    pub gpu: Option<(usize, bool)>,
 }
 
 impl Note {
     fn say(name: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { name: name.into(), bar: None, text: text.into() }
+        Self { name: name.into(), bar: None, text: text.into(), gpu: None }
     }
 
     fn bar(name: impl Into<String>, share: f64, color: Color, text: String) -> Self {
-        Self { name: name.into(), bar: Some(Bar { share, color, alive: color == CRIMSON }), text }
+        Self { name: name.into(), bar: Some(Bar { share, color, alive: color == CRIMSON }), text, gpu: None }
     }
 }
 
@@ -66,7 +67,7 @@ pub fn orders(view: &View) -> Vec<Order> {
     if view.filter == Some(Tool::Colab) {
         let on = view.labs().filter(|dish| dish.state == State::On);
         let lines: Vec<_> = on.take(2).map(|dish| say(format!("{}: {}", dish.name(), dish.why))).collect();
-        let none = || vec![say(format!("agents rent a {} on colab {} when they need one", view.gpu, view.picked))];
+        let none = || vec![say(format!("cook colab run train.py gives your agents a {} on {}", view.gpu, view.picked))];
         return if lines.is_empty() { none() } else { lines };
     }
     let mut lines = Vec::new();
@@ -166,29 +167,35 @@ fn instead(view: &View, dish: &Dish) -> Option<Note> {
     Some(Note::say("use instead", format!("{}, {}", best.name(), best.why)))
 }
 
-fn lab(view: &View, dish: &Dish, units: &Units) -> Vec<Note> {
-    if dish.state == State::Cooked {
-        return vec![Note::say("agents", "stop here and tell you; they never switch accounts")];
+fn lab(view: &View, units: &Units) -> Vec<Note> {
+    let rate = |gpu: &Gpu| view.rates.get(gpu.name).copied().unwrap_or(gpu.rate);
+    let most = GPUS.iter().map(|gpu| 1.0 / rate(gpu)).fold(0.0, f64::max);
+    let note = |(at, gpu): (usize, &Gpu)| {
+        let (each, picked) = (rate(gpu), gpu.name == view.gpu);
+        let lasts = span((units.left / each * 60.0) as i64);
+        let about = if view.rates.contains_key(gpu.name) { "" } else { "~" };
+        let share = if units.left < 1.0 { 0.0 } else { 100.0 / each / most };
+        let text = format!("{} GB  {lasts:>7}  {:>5}/h", gpu.memory, format!("{about}{each:.1}"));
+        let color = if picked { AMBER } else { STONE };
+        Note { gpu: Some((at, picked)), ..Note::bar(gpu.name, share, color, text) }
+    };
+    GPUS.iter().enumerate().map(note).collect()
+}
+
+pub fn heading(dish: &Dish) -> String {
+    let units = dish.account.units.as_ref().filter(|_| dish.account.signed_in);
+    match (units, &dish.plate) {
+        (Some(units), _) if dish.state == State::On => {
+            let named = units.machines.first().and_then(|machine| machine.name.as_ref());
+            let named = named.map_or(String::new(), |name| format!(", named {name}"));
+            format!("{} on{named}", units.kinds())
+        }
+        (Some(units), _) if units.left >= 1.0 => format!("{:.0} units last this long on a", units.left),
+        (Some(_), _) => "no units left".into(),
+        (None, Some(plate)) if dish.state != State::Cook || plate.empty_in.is_none() => String::new(),
+        _ if dish.state == State::Out => String::new(),
+        _ => dish.why.clone(),
     }
-    if dish.state != State::On {
-        return vec![
-            Note::say("your agent runs", "cook colab run train.py"),
-            Note::say("on a", format!("{}, Shift+Tab takes another", view.gpu)),
-            Note::say("after that", "the machine stops by itself"),
-        ];
-    }
-    let on = units.machines.iter().take(2);
-    let mut notes: Vec<_> = on
-        .map(|on| {
-            let name = on.name.as_ref().map(|name| format!("on, named {name}"));
-            Note::say(&on.kind, name.unwrap_or("on, started somewhere else".into()))
-        })
-        .collect();
-    if units.rate > 0.0 {
-        notes.push(Note::say("costs", format!("{:.0} units a day", units.rate * 24.0)));
-    }
-    notes.push(Note::say("Delete", "stops it, the files on it are gone"));
-    notes
 }
 
 pub fn twin<'a>(view: &'a View, account: &Account, tool: Tool) -> Option<&'a Account> {
@@ -199,7 +206,7 @@ pub fn twin<'a>(view: &'a View, account: &Account, tool: Tool) -> Option<&'a Acc
 
 pub fn notes(view: &View, dish: &Dish) -> Vec<Note> {
     if let Some(units) = dish.account.units.as_ref().filter(|_| dish.account.signed_in) {
-        return lab(view, dish, units);
+        return lab(view, units);
     }
     let mut notes = Vec::new();
     match (dish.state, &dish.plate) {

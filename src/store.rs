@@ -22,6 +22,7 @@ pub struct Picks {
     pub hidden: BTreeSet<String>,
     pub colab: String,
     pub gpu: String,
+    pub rates: BTreeMap<String, f64>,
 }
 
 impl Default for Picks {
@@ -32,7 +33,8 @@ impl Default for Picks {
             names: BTreeMap::new(),
             hidden: BTreeSet::new(),
             colab: "main".into(),
-            gpu: GPUS[0].into(),
+            gpu: GPUS[0].name.into(),
+            rates: BTreeMap::new(),
         }
     }
 }

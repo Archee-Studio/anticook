@@ -190,6 +190,7 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         (view.font, view.waiting, view.said) = (Font::here(), reader.left() > 0, said.take());
         view.picked.clone_from(&picks.colab);
         view.gpu.clone_from(&picks.gpu);
+        view.rates.clone_from(&picks.rates);
         view.filter = tab.take();
         view.sift();
         let end = run(&mut view, Some(&mut reader), &|name, gpu| {
@@ -197,7 +198,7 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         })
         .map_err(told)?;
         drop(reader);
-        picks = Picks { mode: view.mode, last: picks.last, ..store.picks() };
+        picks = Picks { mode: view.mode, last: picks.last, rates: view.rates.clone(), ..store.picks() };
         if let End::Stop(account) = &end {
             forget(&mut view.status, account.tool, &account.name);
             tab = Some(account.tool);

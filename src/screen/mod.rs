@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -73,6 +73,7 @@ pub struct View {
     pub new: Option<New>,
     pub picked: String,
     pub gpu: String,
+    pub rates: BTreeMap<String, f64>,
     copies: bool,
     pub mode: Mode,
     pub said: Option<String>,
@@ -97,7 +98,8 @@ impl View {
             filter: None,
             new: None,
             picked: "main".into(),
-            gpu: GPUS[0].into(),
+            gpu: GPUS[0].name.into(),
+            rates: BTreeMap::new(),
             copies: false,
             mode,
             said: None,
@@ -113,11 +115,23 @@ impl View {
 
     pub fn demo(scene: &str) -> Result<Self, String> {
         let status = mock::load(scene, Timestamp::now())?;
-        Ok(Self {
+        let mut view = Self {
             scene: mock::SCENES.iter().position(|(name, _)| *name == scene),
             picked: "lab".into(),
             ..Self::new(status, Mode::Auto)
-        })
+        };
+        view.learn();
+        Ok(view)
+    }
+
+    fn learn(&mut self) {
+        for units in self.status.accounts.iter().filter_map(|account| account.units.as_ref()) {
+            if let ([machine], 1) = (&units.machines[..], units.on)
+                && units.rate > 0.0
+            {
+                self.rates.insert(machine.kind.clone(), units.rate);
+            }
+        }
     }
 
     pub fn chosen(&self) -> Option<&Dish> {
@@ -156,6 +170,7 @@ impl View {
                 }
             }
         }
+        self.learn();
         self.status.at = Timestamp::now();
         let on_new = self.touched && self.on_new();
         let chosen = self.chosen().filter(|_| self.touched).map(|dish| dish.account.clone());
@@ -352,8 +367,8 @@ impl View {
             KeyCode::Left => self.turn(-1),
             KeyCode::Right => self.turn(1),
             KeyCode::BackTab if self.filter == Some(Tool::Colab) => {
-                let at = GPUS.iter().position(|gpu| *gpu == self.gpu).map_or(0, |at| at + 1);
-                self.gpu = GPUS[at % GPUS.len()].into();
+                let at = GPUS.iter().position(|gpu| gpu.name == self.gpu).map_or(0, |at| at + 1);
+                self.gpu = GPUS[at % GPUS.len()].name.into();
             }
             KeyCode::BackTab => self.mode = if self.mode == Mode::Yolo { Mode::Auto } else { Mode::Yolo },
             KeyCode::Enter => return self.cook(sure),
@@ -409,7 +424,7 @@ impl View {
             Hit::Row(row) if row == self.cursor => return self.cook(sure),
             Hit::Row(row) => self.cursor = row,
             Hit::Mode(mode) => self.mode = mode,
-            Hit::Gpu(at) => self.gpu = GPUS[at].into(),
+            Hit::Gpu(at) => self.gpu = GPUS[at].name.into(),
             Hit::Order(at) => {
                 if self.follows(at) {
                     return self.cook(sure);
@@ -652,6 +667,7 @@ mod tests {
         let mode = view.mode;
         view.press(KeyCode::BackTab.into());
         assert_eq!((view.gpu.as_str(), view.mode), ("L4", mode));
+        assert!(GPUS.iter().any(|gpu| gpu.name == view.gpu));
         view.click(Hit::Filter(None));
         view.press(KeyCode::BackTab.into());
         assert!(view.gpu == "L4" && view.mode != mode);
@@ -666,6 +682,16 @@ mod tests {
         assert!(matches!(view.press(KeyCode::Char('2').into()), Some(End::Start(night)) if night.name == "night"));
         view.press(KeyCode::Char('9').into());
         assert_eq!(view.query, "9");
+    }
+
+    #[test]
+    fn a_rate_that_was_seen_replaces_the_guess() {
+        let view = demo();
+        assert_eq!(view.rates.iter().map(|(gpu, rate)| (gpu.as_str(), *rate)).collect::<Vec<_>>(), [("A100", 11.77)]);
+        let home = view.labs().find(|dish| dish.account.name == "home");
+        let notes = home.map(|home| advice::notes(&view, home)).unwrap_or_default();
+        assert!(notes.iter().any(|note| note.name == "A100" && note.text.ends_with(" 11.8/h")));
+        assert!(notes.iter().any(|note| note.name == "T4" && note.text.ends_with(" ~1.2/h")));
     }
 
     #[test]

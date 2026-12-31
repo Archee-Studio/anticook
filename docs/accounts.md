@@ -29,7 +29,7 @@ Colab is for your agents, so there is nothing to start here. Enter picks the acc
 cook colab run train.py
 ```
 
-`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself.
+`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself. Under the list `cook` shows how long the units of the chosen account last on each. Google publishes no rates, so a rate with `~` is what other people measured at the end of 2026. Once you had one machine on, its real rate takes that place.
 
 `cook --skill` is the page an agent reads first. It tells the agent to stop what it started, and to stop and ask when the units are gone. Delete, twice, stops a machine that was left on. `cook` can't see if a machine is busy, so it only says what is on.
 
