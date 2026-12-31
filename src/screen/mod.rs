@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io,
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
@@ -24,10 +24,7 @@ use crate::{
     mock,
     quota::{Account, Status, Tool},
     reader::{Found, Reader},
-    tools::{
-        Mode,
-        colab::{GPUS, MACHINE},
-    },
+    tools::Mode,
 };
 
 pub mod font;
@@ -45,7 +42,6 @@ pub enum Hit {
     Mode(Mode),
     New,
     Tool(Tool),
-    Gpu(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +56,6 @@ pub enum End {
     Start(Account),
     Login(Account),
     New(Tool, String),
-    Open(Account, String, Option<&'static str>),
     Stop(Account),
 }
 
@@ -73,7 +68,8 @@ pub struct View {
     pub query: String,
     pub filter: Option<Tool>,
     pub new: Option<New>,
-    pub gpu: Option<usize>,
+    pub picked: String,
+    copies: bool,
     pub mode: Mode,
     pub said: Option<String>,
     pub font: Font,
@@ -95,7 +91,8 @@ impl View {
             query: String::new(),
             filter: None,
             new: None,
-            gpu: None,
+            picked: "main".into(),
+            copies: false,
             mode,
             said: None,
             font: Font::Plain,
@@ -109,7 +106,11 @@ impl View {
 
     pub fn demo(scene: &str) -> Result<Self, String> {
         let status = mock::load(scene, Timestamp::now())?;
-        Ok(Self { scene: mock::SCENES.iter().position(|(name, _)| *name == scene), ..Self::new(status, Mode::Auto) })
+        Ok(Self {
+            scene: mock::SCENES.iter().position(|(name, _)| *name == scene),
+            picked: "lab".into(),
+            ..Self::new(status, Mode::Auto)
+        })
     }
 
     pub fn chosen(&self) -> Option<&Dish> {
@@ -249,21 +250,14 @@ impl View {
         None
     }
 
-    fn lab(&mut self) -> Option<End> {
-        let dish = self.chosen()?;
-        let (name, account) = (dish.name(), dish.account.clone());
-        let units = account.units.as_ref()?;
-        match dish.state {
-            State::On => match units.machines.iter().find_map(|machine| machine.name.clone()) {
-                Some(machine) => {
-                    return self.go(End::Open(account, machine, None), format!("would open a shell on {name}"));
-                }
-                None => self.said = Some(format!("{name} was started somewhere else; Delete stops it")),
-            },
-            State::Cooked => self.said = Some(format!("{name} has no units, and Colab allows a shell only with units")),
-            _ => self.gpu = Some(0),
-        }
-        None
+    fn pick(&mut self) {
+        let Some(dish) = self.chosen() else { return };
+        let (name, state) = (dish.account.name.clone(), dish.state);
+        self.said = Some(match state {
+            State::Cooked => format!("agents now use {name}, but it has no units"),
+            _ => format!("agents now use {name}; paste the copied line to yours"),
+        });
+        (self.picked, self.copies) = (name, true);
     }
 
     fn go(&mut self, end: End, would: String) -> Option<End> {
@@ -272,13 +266,6 @@ impl View {
             return None;
         }
         Some(end)
-    }
-
-    fn pick(&mut self, gpu: usize) -> Option<End> {
-        self.gpu = None;
-        let account = self.chosen()?.account.clone();
-        let would = format!("would start a {} on {}", GPUS[gpu], account.title());
-        self.go(End::Open(account, MACHINE.into(), Some(GPUS[gpu])), would)
     }
 
     fn delete(&mut self, sure: bool) -> Option<End> {
@@ -300,12 +287,9 @@ impl View {
             self.new = Some(New { tool: self.filter, name: String::new() });
             return None;
         }
-        if self.chosen().is_some_and(|dish| dish.account.units.is_some() && dish.state != State::Out) {
-            return self.lab();
-        }
         let dish = self.chosen()?;
         if dish.account.tool == Tool::Colab && dish.state != State::Out {
-            self.said = Some(format!("{}: {}", dish.name(), dish.why));
+            self.pick();
             return None;
         }
         let (name, account) = (dish.name(), dish.account.clone());
@@ -342,17 +326,6 @@ impl View {
         }
         if self.new.is_some() {
             return self.write(key);
-        }
-        if let Some(gpu) = self.gpu.take() {
-            match key.code {
-                KeyCode::Left => self.gpu = Some((gpu + GPUS.len() - 1) % GPUS.len()),
-                KeyCode::Right | KeyCode::Tab => self.gpu = Some((gpu + 1) % GPUS.len()),
-                KeyCode::Enter => return self.pick(gpu),
-                _ => {}
-            }
-            if matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Esc) {
-                return None;
-            }
         }
         match key.code {
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
@@ -397,12 +370,9 @@ impl View {
             new.tool = Some(tool);
             return None;
         }
-        let gpu = self.gpu.take();
         self.new = None;
         match hit {
             Hit::Tool(_) => {}
-            Hit::Gpu(at) if gpu == Some(at) => return self.pick(at),
-            Hit::Gpu(at) => self.gpu = Some(at),
             Hit::New => {
                 self.cursor = self.rows.len();
                 return self.cook(sure);
@@ -420,19 +390,32 @@ impl View {
     }
 }
 
-pub fn run(view: &mut View, reader: Option<&mut Reader>) -> io::Result<End> {
+pub fn run(view: &mut View, reader: Option<&mut Reader>, picked: &dyn Fn(&str)) -> io::Result<End> {
     let mut terminal = ratatui::init();
-    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| serve(&mut terminal, view, reader));
+    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| serve(&mut terminal, view, reader, picked));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+pub const LINE: &str = "You can use a GPU with cook colab. Run cook --skill first, it tells you how.";
+const COPY: &str = "\x1b]52;c;WW91IGNhbiB1c2UgYSBHUFUgd2l0aCBjb29rIGNvbGFiLiBSdW4gY29vayAtLXNraWxsIGZpcnN0LCBpdCB0ZWxscyB5b3UgaG93Lg==\x07";
+
+fn copy() -> io::Result<()> {
+    io::stdout().write_all(COPY.as_bytes())?;
+    io::stdout().flush()
 }
 
 const FRAME: Duration = Duration::from_millis(70);
 const REST: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_secs(30);
 
-fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mut Reader>) -> io::Result<End> {
+fn serve(
+    terminal: &mut DefaultTerminal,
+    view: &mut View,
+    mut reader: Option<&mut Reader>,
+    picked: &dyn Fn(&str),
+) -> io::Result<End> {
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
     let mut early = VecDeque::new();
     let full = shade::full();
@@ -486,6 +469,7 @@ fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mu
             continue;
         }
         active = Instant::now();
+        let before = view.picked.clone();
         let end = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => view.press(key),
             Event::Mouse(mouse) => match mouse.kind {
@@ -500,6 +484,12 @@ fn serve(terminal: &mut DefaultTerminal, view: &mut View, mut reader: Option<&mu
             },
             _ => None,
         };
+        if std::mem::take(&mut view.copies) {
+            copy()?;
+        }
+        if view.picked != before {
+            picked(&view.picked);
+        }
         if let Some(end) = end {
             return Ok(end);
         }
@@ -611,24 +601,18 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_starts_only_on_an_account_with_units() {
+    fn enter_picks_the_colab_account_agents_use_and_starts_nothing() {
         let mut view = lab(1);
-        assert!(view.press(KeyCode::Enter.into()).is_none() && view.gpu == Some(0));
-        view.press(KeyCode::Right.into());
-        let end = view.press(KeyCode::Enter.into());
-        assert!(matches!(end, Some(End::Open(account, _, Some("L4"))) if account.name == "home"));
-        let mut empty = lab(2);
-        assert!(empty.press(KeyCode::Enter.into()).is_none() && empty.gpu.is_none() && empty.said.is_some());
-        view = lab(1);
-        view.press(KeyCode::Enter.into());
+        assert_eq!(view.picked, "main");
+        assert!(view.press(KeyCode::Enter.into()).is_none() && view.picked == "home");
         view.press(KeyCode::Down.into());
-        assert!(view.gpu.is_none() && view.cursor == 2);
+        view.press(KeyCode::Enter.into());
+        assert!(view.picked == "spare" && view.said.is_some_and(|said| said.contains("no units")));
     }
 
     #[test]
-    fn a_machine_opens_at_once_and_stops_on_the_second_delete() {
+    fn a_machine_stops_on_the_second_delete() {
         let mut view = lab(0);
-        assert!(matches!(view.press(KeyCode::Enter.into()), Some(End::Open(_, name, None)) if name == "cook"));
         assert!(view.press(KeyCode::Delete.into()).is_none() && view.said.is_some());
         view.press(KeyCode::Up.into());
         assert!(view.press(KeyCode::Delete.into()).is_none());

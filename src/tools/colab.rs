@@ -1,4 +1,4 @@
-use std::{env, process::Command};
+use std::process::Command;
 
 use super::{Home, Trouble};
 use crate::{
@@ -6,8 +6,6 @@ use crate::{
     shell::{Shell, find},
 };
 
-pub const GPUS: [&str; 3] = ["T4", "L4", "A100"];
-pub const MACHINE: &str = "cook";
 const LOGIN: &str = "application_default_credentials.json";
 const OUT: [&str; 2] = ["authorize colab-cli", "No valid default credentials"];
 const SCOPES: &str = concat!(
@@ -71,27 +69,10 @@ pub fn login(home: &Home) -> Result<Command, Trouble> {
     Ok(command)
 }
 
-pub fn open(home: &Home, machine: &str, gpu: Option<&str>) -> Result<Command, Trouble> {
-    if !key() {
-        return Err(Trouble("colab needs an ssh key first: ssh-keygen -t ed25519".into()));
-    }
-    let mut command = build(home, "colab")?;
-    command.args(["ssh", "-s", machine]);
-    if let Some(gpu) = gpu {
-        command.args(["--gpu", gpu]);
-    }
-    Ok(command)
-}
-
 pub fn stop(home: &Home, machine: &Machine) -> Result<Command, Trouble> {
     let mut command = build(home, "colab")?;
     command.args(["stop", "-s", machine.name.as_ref().unwrap_or(&machine.id)]);
     Ok(command)
-}
-
-pub fn key() -> bool {
-    let folder = env::home_dir().map(|home| home.join(".ssh"));
-    folder.is_some_and(|folder| ["id_ed25519.pub", "id_ecdsa.pub"].iter().any(|name| folder.join(name).is_file()))
 }
 
 pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, Trouble> {

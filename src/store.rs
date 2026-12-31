@@ -20,11 +20,12 @@ pub struct Picks {
     pub last: Option<(Tool, String)>,
     pub names: BTreeMap<String, String>,
     pub hidden: BTreeSet<String>,
+    pub colab: String,
 }
 
 impl Default for Picks {
     fn default() -> Self {
-        Self { mode: Mode::Auto, last: None, names: BTreeMap::new(), hidden: BTreeSet::new() }
+        Self { mode: Mode::Auto, last: None, names: BTreeMap::new(), hidden: BTreeSet::new(), colab: "main".into() }
     }
 }
 

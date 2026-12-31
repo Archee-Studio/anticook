@@ -23,9 +23,15 @@ The [Colab CLI](https://github.com/googlecolab/google-colab-cli) keeps one login
 
 The `colab` tab is there when the Colab CLI is installed. It is not part of `all`, because units don't run out at the end of the week.
 
-Enter lets you pick a GPU, starts it and opens a shell with `colab ssh`. When you leave the shell, the machine stays on and keeps using units until you press Delete twice. `cook` can't see if a machine is busy, so it only says that it is on.
+Colab is for your agents, so there is nothing to start here. Enter picks the account they use and copies a line you can paste to one. From then on `cook colab` is the Colab CLI on that account, with every command it has:
 
-An account without units gets no shell, because [Colab](https://research.google.com/colaboratory/faq.html) allows one only with a positive balance. Colab also forbids several accounts to get around its limits. `cook` starts the one account you pick, never spreads a job over two and never moves on when one is empty. Whether you may have a second account at all is between you and Google.
+```sh
+cook colab run --gpu T4 train.py
+```
+
+`cook --skill` is the page an agent reads first. It tells the agent to stop what it started, and to stop and ask when the units are gone. Delete, twice, stops a machine that was left on. `cook` can't see if a machine is busy, so it only says what is on.
+
+[Colab](https://research.google.com/colaboratory/faq.html) forbids several accounts to get around its limits. There is one picked account at a time and only you change it, on this screen. `cook` never spreads a job over two and never moves on when one is empty. Whether you may have a second account at all is between you and Google.
 
 ## The rules of the tools
 

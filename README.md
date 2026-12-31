@@ -18,6 +18,8 @@ You pay for Claude Code, Codex and Antigravity by the week, and what you don't u
 
 `cook --scene rush` shows it with made-up accounts. `cook doctor` finds what is wrong. Words after `--` go to the tool: `cook -- --resume`.
 
+Agents have no screen, so they get `cook status --json`, and `cook --skill` teaches them the rest.
+
 | Key | Does |
 | --- | --- |
 | type | search |
@@ -32,7 +34,7 @@ You pay for Claude Code, Codex and Antigravity by the week, and what you don't u
 
 In the bar, full gray is used, open circles go at your present pace, and red or white is wasted. The line is now, and it moves right.
 
-With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed there is a `colab` tab too: the units left, what is on, and a GPU with a shell on Enter.
+With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed there is a `colab` tab too: the units left and what is on. Enter picks the account your agents use, and they run `cook colab run --gpu T4 train.py`.
 
 [How it decides what goes first](docs/order.md) · [How it reads your quota](docs/reading.md) · [More than one account](docs/accounts.md)
 

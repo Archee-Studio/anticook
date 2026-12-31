@@ -7,7 +7,6 @@ use crate::{
     screen::font::Font,
     shell::{Shell, find},
     store::Picks,
-    tools::colab,
     tools::{Home, homes},
 };
 
@@ -112,13 +111,8 @@ pub fn doctor(picks: &Picks) -> (String, bool) {
         }
     }
     accounts(&mut report, &read, picks);
-    if find("colab").is_some() {
-        if find("gcloud").is_none() {
-            report.say("note", "gcloud", "not installed; you need it to add another colab account");
-        }
-        if !colab::key() {
-            report.say("note", "ssh key", "none in ~/.ssh; colab needs one: ssh-keygen -t ed25519");
-        }
+    if find("colab").is_some() && find("gcloud").is_none() {
+        report.say("note", "gcloud", "not installed; you need it to add another colab account");
     }
     if find("curl").is_none() {
         report.fault("curl", "not installed, so there is no news about resets");
