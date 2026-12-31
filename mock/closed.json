@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "at": "2026-12-31T13:00:00Z",
+  "news": {
+    "offline": false,
+    "resets": [],
+    "odds": [
+      {
+        "tool": "codex",
+        "day": 0.31
+      }
+    ],
+    "past": [
+      {
+        "tool": "claude",
+        "last": "2026-12-09T09:00:00Z",
+        "every_days": 19
+      },
+      {
+        "tool": "codex",
+        "last": "2026-12-24T17:00:00Z",
+        "every_days": 6
+      },
+      {
+        "tool": "agy",
+        "last": "2026-12-21T06:00:00Z",
+        "every_days": 11
+      }
+    ]
+  },
+  "accounts": [
+    {
+      "tool": "claude",
+      "name": "work",
+      "email": "chef@example.com",
+      "plan": "Ultra",
+      "signed_in": true,
+      "login_until": "2027-01-27T13:00:00Z",
+      "last": true,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [
+        {
+          "name": "all",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 100,
+              "resets_at": "2027-01-03T15:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "fable",
+          "part_of": "all",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 40,
+              "resets_at": "2027-01-03T15:00:00Z"
+            }
+          ]
+        }
+      ],
+      "banked": []
+    },
+    {
+      "tool": "claude",
+      "name": "side",
+      "email": "baker@example.com",
+      "plan": "Pro",
+      "signed_in": true,
+      "login_until": "2027-01-27T13:00:00Z",
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [
+        {
+          "name": "all",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 63,
+              "resets_at": "2027-01-02T13:00:00Z"
+            },
+            {
+              "minutes": 300,
+              "used": 100,
+              "resets_at": "2026-12-31T14:12:00Z"
+            }
+          ]
+        }
+      ],
+      "banked": []
+    },
+    {
+      "tool": "codex",
+      "name": "main",
+      "email": "saucier@example.com",
+      "plan": "Pro",
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [
+        {
+          "name": "all",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 100,
+              "resets_at": "2027-01-01T15:00:00Z"
+            }
+          ]
+        }
+      ],
+      "banked": []
+    },
+    {
+      "tool": "codex",
+      "name": "side",
+      "email": "butcher@example.com",
+      "plan": "Plus",
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [
+        {
+          "name": "all",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 100,
+              "resets_at": "2027-01-04T13:00:00Z"
+            }
+          ]
+        }
+      ],
+      "banked": []
+    },
+    {
+      "tool": "agy",
+      "name": "home",
+      "email": "grocer@example.com",
+      "plan": "Pro",
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [
+        {
+          "name": "gemini",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 100,
+              "resets_at": "2027-01-01T00:00:00Z"
+            },
+            {
+              "minutes": 300,
+              "used": 100,
+              "resets_at": "2026-12-31T16:20:00Z"
+            }
+          ]
+        },
+        {
+          "name": "others",
+          "windows": [
+            {
+              "minutes": 10080,
+              "used": 100,
+              "resets_at": "2027-01-02T13:00:00Z"
+            },
+            {
+              "minutes": 300,
+              "used": 100,
+              "resets_at": "2026-12-31T16:20:00Z"
+            }
+          ]
+        }
+      ],
+      "banked": []
+    }
+  ]
+}
