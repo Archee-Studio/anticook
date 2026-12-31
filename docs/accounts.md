@@ -29,7 +29,11 @@ Colab is for your agents, so there is nothing to start here. Enter picks the acc
 cook colab run train.py
 ```
 
-`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself.
+`run` and `new` rent the GPU you chose with Shift+Tab on the `colab` tab, unless the command names one itself. Under the list `cook` says how long the units of the chosen account last on that GPU, and what your agents did with it: each run of the last 30 days with its GPU, its time and its units, the running one first. A machine that is on and does nothing is called out on top. An account without runs shows what an hour, a night and a day on that GPU cost.
+
+The runs come from the history the Colab CLI keeps in `~/.config/colab-cli/history`. `cook` takes the name, the times, the GPU and the way a run ended, and never your code or its output. That history doesn't name the account, so `cook` gives each `run` and `new` a name, like `train-4f2a`, unless the command has one, and notes the account next to it. A run it didn't start counts for the login the CLI itself has.
+
+Google publishes no rates, so a rate with `~` is what other people measured at the end of 2026. Once you had one machine on, its real rate takes that place.
 
 `cook --skill` is the page an agent reads first. It tells the agent to stop what it started, and to stop and ask when the units are gone. Delete, twice, stops a machine that was left on. `cook` can't see if a machine is busy, so it only says what is on.
 

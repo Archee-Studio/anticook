@@ -29,6 +29,11 @@ fn move_to_now(status: &mut Status, shift: SignedDuration) {
     for past in &mut status.news.past {
         past.last += shift;
     }
+    for run in &mut status.runs {
+        run.start += shift;
+        run.seen += shift;
+        run.end = run.end.map(|at| at + shift);
+    }
     for account in &mut status.accounts {
         account.read_at += shift;
         account.login_until = account.login_until.map(|at| at + shift);

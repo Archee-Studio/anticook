@@ -7,7 +7,7 @@ use ratatui::{
 
 use super::{
     Hit, View,
-    advice::{ahead, notes, orders, twin, verdict},
+    advice::{Look, ahead, heading, notes, orders, twin, verdict},
     font::Font,
     shade::{AMBER, ASH, BONE, CRIMSON, FAINT, GROUND, LIGHT, RAISED, STEEL, STONE},
 };
@@ -170,10 +170,10 @@ impl Pen<'_> {
         }
     }
 
-    fn now(&mut self, area: Rect, time: f64, taken: u16) {
+    fn now(&mut self, area: Rect, time: f64) {
         let text = self.rich("now →", "now >");
         let at = share(time, area.width).min(area.width.saturating_sub(5));
-        if at > taken + 1 && area.width > 5 {
+        if area.width > 5 {
             self.put(area.x + at, area.y, text, STONE);
         }
     }
@@ -266,7 +266,7 @@ fn radar(pen: &mut Pen, area: Rect, view: &View) {
     for (stop, column) in stops.into_iter().zip(columns.iter().copied()) {
         let hot = if stop == Some(Tool::Colab) { AMBER } else { STEEL };
         let on = (view.filter == stop).then_some((GROUND, if stop == Some(Tool::Colab) { AMBER } else { BONE }));
-        pen.tab(column.x, column.y, stop.map_or("all", Tool::name), on, Hit::Filter(stop));
+        pen.tab(column.x, column.y, stop.map_or("all", Tool::title), on, Hit::Filter(stop));
         let room = column.width.saturating_sub(2) as usize;
         let Some(tool) = stop else {
             let count = view.agents().count();
@@ -362,14 +362,14 @@ fn list(pen: &mut Pen, area: Rect, view: &View, pitch: u16) {
             _ => pen.dots(bar, plate, dish.account.reading),
         }
         if thick > 1 {
-            let plan = dish.account.plan.as_deref().unwrap_or_default();
-            pen.put(columns.name + 7, y + 1, &fit(plan, columns.long + 8), ASH);
-            let who = dish.account.email.as_deref().map(masked).unwrap_or_default();
-            pen.put(columns.bar.x, y + 1, &fit(&who, columns.bar.width.into()), ASH);
+            let hide = pen.rich('•', '*');
+            let who = [dish.account.plan.clone(), dish.account.email.as_deref().map(|email| masked(email, hide))];
+            let who = who.into_iter().flatten().collect::<Vec<_>>().join("  ");
+            pen.put(columns.name + 7, y + 1, &fit(&who, columns.long + 8), ASH);
             let ends = plate.map(|plate| plate.minutes).or(units.and_then(Units::lasts).filter(|at| *at < WEEK));
             let when = ends.map(|at| local(view.status.at + SignedDuration::from_mins(at)));
             if chosen && plate.is_some_and(|plate| plate.state == State::Cook) {
-                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time), who.chars().count() as u16);
+                pen.now(Rect { y: y + 1, ..bar }, plate.map_or(0.0, |plate| plate.time));
             }
             pen.put(columns.reset, y + 1, &when.unwrap_or_default(), ASH);
         }
@@ -431,13 +431,14 @@ fn new(pen: &mut Pen, row: Rect, columns: &Columns, view: &View) {
         return;
     };
     pen.put(columns.name, row.y, "+", LIGHT);
-    let at = pen.bold(columns.name + 7, row.y, &new.name, LIGHT);
+    let room = columns.bar.x.saturating_sub(columns.name + 10) as usize;
+    let shown: String = new.name.chars().skip(new.name.len().saturating_sub(room)).collect();
+    let at = pen.bold(columns.name + 7, row.y, &shown, LIGHT);
     pen.put(at, row.y, "_", if new.tool.is_some() { CRIMSON } else { ASH });
     if new.name.is_empty() {
         pen.put(at + 1, row.y, "type a name", ASH);
     }
-    let end = if new.name.is_empty() { at + 12 } else { at };
-    let at = pen.chips(columns.bar.x.max(end + 3), row.y, &view.tools(), new.tool);
+    let at = pen.chips(columns.bar.x, row.y, &view.tools(), new.tool);
     let folder = new.tool.filter(|_| !new.name.is_empty()).map(|tool| format!("~/{}{}", tool.folder(), new.name));
     pen.put(at + 2, row.y, &folder.unwrap_or_default(), ASH);
 }
@@ -447,17 +448,15 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
     let (account, now) = (&dish.account, view.status.at);
     let columns = Columns::of(area, view);
     let end = pen.bold(columns.name, area.y, &dish.name(), LIGHT);
-    let new = match &dish.plate {
-        Some(plate) => dish.state == State::Cook && plate.empty_in.is_some(),
-        None => matches!(dish.state, State::Unread | State::Reading),
+    let end = pen.put(end + 2, area.y, &fit(&heading(view, dish), area.right().saturating_sub(end + 4) as usize), BONE);
+    let read = match minutes(account.read_at, now) {
+        _ if account.reading => "reading".into(),
+        0 => "read now".into(),
+        long => format!("read {} ago", span(long)),
     };
-    let why = if new { dish.why.as_str() } else { "" };
-    let end = pen.put(end + 2, area.y, &fit(why, area.right().saturating_sub(end + 4) as usize), BONE);
-    let read =
-        if account.reading { "reading".into() } else { format!("read {} ago", span(minutes(account.read_at, now))) };
     let plan = account.plan.clone().or_else(|| twin(view, account, Tool::Agy)?.plan.clone());
     let facts = [
-        account.email.as_deref().map(masked).filter(|_| thin),
+        account.email.as_deref().map(|email| masked(email, pen.rich('•', '*'))).filter(|_| thin),
         plan.filter(|_| thin || account.tool == Tool::Colab),
         account.login_until.filter(|_| account.signed_in).map(|at| format!("login {} left", span(minutes(now, at)))),
         Some(read),
@@ -472,32 +471,44 @@ fn details(pen: &mut Pen, area: Rect, view: &View, thin: bool) {
         at = start.saturating_sub(3);
     }
     for (y, note) in (area.y + 1..area.bottom()).zip(notes(view, dish)) {
-        let name = columns.bar.x.saturating_sub(columns.name + 1) as usize;
-        pen.put(columns.name, y, &fit(&note.name, name), STONE);
+        let end = if note.kind.is_empty() { columns.bar.x } else { columns.note };
+        let ghost = note.look == Look::Ghost;
+        let ink = if ghost { FAINT } else { STONE };
+        if note.look == Look::Button {
+            pen.tab(columns.name, y, &note.name, Some((GROUND, BONE)), Hit::Enter);
+        } else {
+            pen.put(columns.name, y, &fit(&note.name, end.saturating_sub(columns.name + 1) as usize), ink);
+        }
+        pen.put(columns.note, y, &fit(&note.kind, 7), ink);
         let mut x = columns.bar.x;
         if let Some(bar) = &note.bar {
             let (full, bare) = pen.rich(("●", "·"), ("#", "."));
-            let on = share(bar.share, columns.bar.width).max(u16::from(bar.share > 0.0));
-            for at in 0..columns.bar.width {
+            let width = columns.bar.width.saturating_sub(bar.open.into());
+            let on = share(bar.share, width).max(u16::from(bar.share > 0.0));
+            for at in 0..width {
                 let dot = if bar.alive { pen.pop(at, y, full) } else { full };
-                pen.put(x + at, y, if at < on { dot } else { bare }, if at < on { bar.color } else { FAINT });
+                if at < on || !bar.open {
+                    pen.put(x + at, y, if at < on { dot } else { bare }, if at < on { bar.color } else { FAINT });
+                }
             }
             x = columns.bar.right() + 2;
         }
-        pen.put(x, y, &fit(&note.text, area.right().saturating_sub(x) as usize), BONE);
+        pen.put(x, y, &fit(&note.text, area.right().saturating_sub(x) as usize), if ghost { FAINT } else { BONE });
     }
 }
 
 fn foot(pen: &mut Pen, area: Rect, view: &View) {
     let y = area.y;
     let lab = view.filter == Some(Tool::Colab);
-    let modes = area.right().saturating_sub(if lab { 37 } else { 23 });
-    if let Some(said) = &view.said {
-        pen.bold(area.x + 2, y, &fit(said, area.width.saturating_sub(4) as usize), LIGHT);
-        return;
-    }
+    let wide = area.width >= pen.rich(90, 100);
+    let modes = area.right().saturating_sub(if wide { 36 } else { 23 });
     let mut at = area.x + 2;
-    if view.query.is_empty() {
+    if let Some(said) = &view.said {
+        let end = pen.bold(at, y, &fit(said, area.width.saturating_sub(4) as usize), LIGHT);
+        if end + 2 > modes {
+            return;
+        }
+    } else if view.query.is_empty() {
         let (up, left) = pen.rich(("↑↓", "←→"), ("up/down", "left/right"));
         let enter = match view.chosen() {
             None => "add",
@@ -508,10 +519,7 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
         let keys = match &view.new {
             Some(new) if new.tool.is_none() => [(left, "choose a tool"), ("type", "name"), ("Esc", "back"), ("", "")],
             Some(_) => [(left, "tool"), ("type", "name"), ("Enter", "sign in"), ("Esc", "back")],
-            None if view.chosen().is_some_and(|dish| dish.state == State::On) => {
-                [(up, "account"), (left, "tool"), ("Enter", enter), ("Delete", "stop it")]
-            }
-            None => [(up, "account"), (left, "tool"), ("Enter", enter), ("type", "search")],
+            None => [(up, "account"), (left, "tool"), ("type", "search"), ("Enter", enter)],
         };
         for (key, does) in keys {
             if key.is_empty() || at as usize + key.chars().count() + does.len() + 2 > modes as usize {
@@ -527,9 +535,16 @@ fn foot(pen: &mut Pen, area: Rect, view: &View) {
     }
     let at = pen.put(modes, y, "Shift+Tab", BONE) + 1;
     if lab {
-        GPUS.into_iter().enumerate().fold(at, |at, (which, gpu)| {
-            pen.tab(at, y, gpu, (gpu == view.gpu).then_some((GROUND, AMBER)), Hit::Gpu(which))
-        });
+        let on = GPUS.iter().position(|gpu| gpu.name == view.gpu).unwrap_or(0);
+        if wide {
+            GPUS.iter().enumerate().fold(at, |at, (spot, gpu)| {
+                pen.tab(at, y, gpu.name, (spot == on).then_some((GROUND, AMBER)), Hit::Gpu(spot))
+            });
+        } else {
+            let next = (on + 1) % GPUS.len();
+            pen.tab(at, y, GPUS[on].name, Some((GROUND, AMBER)), Hit::Gpu(next));
+            pen.tab(at + 6, y, GPUS[next].name, None, Hit::Gpu(next));
+        }
         return;
     }
     let auto = (view.mode == Mode::Auto).then_some((GROUND, BONE));
@@ -610,8 +625,8 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
     let tight = u16::from(pitch == 2 && tall(rows, 2) + 17 > area.height);
     let room = if tight > 0 { tall(rows, 2) } else { room(area, tall(rows, pitch)) };
     let spare = area.height.saturating_sub(room + 17);
-    let gap = if more { 1 + (spare / 4).min(1) } else { 0 };
-    let card = 5 - tight + spare.saturating_sub(4).min(2);
+    let gap = if more { 1 + (spare / 5).min(1) } else { 0 };
+    let card = 5 - tight + spare.min(1) + spare.saturating_sub(5).min(1);
     let [_, top, _, tabs, _, line, body, _, zone, _, keys, _] = Layout::vertical([
         Constraint::Length(1 - tight),
         Constraint::Length(3),
@@ -624,7 +639,7 @@ fn page(pen: &mut Pen, area: Rect, view: &View) {
         Constraint::Length(if more { card } else { 0 }),
         Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(spare.min(1)),
+        Constraint::Length(spare.saturating_sub(1).min(1)),
     ])
     .areas(area);
     let edge = if area.width >= 100 { 3 } else { 2 };
@@ -700,23 +715,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nothing_moves_when_you_choose_another_row_or_tool() {
-        let place = |view: &View| {
-            let still = |hit: &Hit| !matches!(hit, Hit::New) && !matches!(hit, Hit::Row(at) if *at > 0);
-            draw(&mut sheet(80, 24), view)
-                .into_iter()
-                .filter(|(_, hit)| still(hit))
-                .map(|(area, _)| area)
-                .collect::<Vec<_>>()
+    fn place(view: &View, size: (u16, u16)) -> Vec<(u16, u16)> {
+        let mut buf = sheet(size.0, size.1);
+        let hits = draw(&mut buf, view);
+        let lines: Vec<String> = buf
+            .content
+            .chunks(size.0.into())
+            .map(|line| line.iter().map(|cell| cell.symbol().chars().next().unwrap_or(' ')).collect())
+            .collect();
+        let find = |text: &str| {
+            let spot = |(y, line): (usize, &String)| Some((line.find(text)? as u16, y as u16));
+            lines.iter().enumerate().rev().find_map(spot).unwrap_or_default()
         };
-        for (scene, _) in SCENES {
+        let tabs = hits.iter().filter(|(_, hit)| matches!(hit, Hit::Filter(_))).map(|(area, _)| (area.x, area.y));
+        let card = (0, find("read ").1);
+        tabs.chain(["Shift+Tab", "type search", "account "].map(find)).chain([card]).collect()
+    }
+
+    #[test]
+    fn nothing_moves_when_you_choose_another_row_tool_or_gpu() {
+        for (size, scene) in
+            SIZES[3..].iter().copied().chain([(140, 42), (140, 43)]).flat_map(|size| [(size, "rush"), (size, "storm")])
+        {
             let mut view = view(scene);
-            let before = place(&view);
-            view.filter = Some(Tool::Codex);
-            view.sift();
-            assert_eq!(before, place(&view), "{scene}");
+            let before = place(&view, size);
+            for filter in [None].into_iter().chain(view.tools().into_iter().map(Some)) {
+                (view.filter, view.cursor) = (filter, 0);
+                view.sift();
+                for row in 0..view.rows.len() {
+                    view.cursor = row;
+                    view.gpu = GPUS[row % GPUS.len()].name.into();
+                    assert_eq!(before, place(&view, size), "{scene} {size:?} {filter:?} row {row}");
+                }
+            }
+            view.said = Some("short".into());
+            let mut after = place(&view, size);
+            let keys = before.len() - 3..before.len() - 1;
+            after[keys.clone()].copy_from_slice(&before[keys]);
+            assert_eq!(before, after, "{scene} {size:?} with a message");
         }
+    }
+
+    #[test]
+    fn every_gpu_is_a_click_away_and_none_moves() {
+        let mut view = view("rush");
+        view.filter = Some(Tool::Colab);
+        view.sift();
+        let mut shown = |size: (u16, u16), gpu: usize| {
+            view.gpu = GPUS[gpu].name.into();
+            let hits = draw(&mut sheet(size.0, size.1), &view);
+            hits.into_iter().filter(|(_, hit)| matches!(hit, Hit::Gpu(_))).map(|hit| hit.0).collect::<Vec<_>>()
+        };
+        let first = shown((140, 42), 0);
+        assert_eq!(first.len(), GPUS.len());
+        for gpu in 0..GPUS.len() {
+            assert_eq!(shown((140, 42), gpu), first);
+            let small = shown((80, 24), gpu);
+            assert!(small.len() == 2 && small[0].right() <= small[1].x && small[1].right() <= 80, "{small:?}");
+        }
+    }
+
+    #[test]
+    fn the_tools_stay_where_they_are_while_you_type_a_name() {
+        let mut view = view("rush");
+        view.cursor = view.rows.len();
+        let mut spots = Vec::new();
+        for name in ["", "a", "a-name-that-is-quite-long"] {
+            view.new = Some(super::super::New { tool: None, name: name.into() });
+            let hits = draw(&mut sheet(140, 42), &view);
+            spots.push(
+                hits.into_iter().filter(|(_, hit)| matches!(hit, Hit::Tool(_))).map(|hit| hit.0).collect::<Vec<_>>(),
+            );
+        }
+        assert!(spots[0].len() == 4 && spots[0] == spots[1] && spots[1] == spots[2]);
     }
 
     #[test]
@@ -725,7 +796,7 @@ mod tests {
             let mut buf = sheet(wide, high);
             draw(&mut buf, &view("rush"));
             let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
-            assert!(text.contains("@ex…") && !text.contains("example"));
+            assert!(text.contains("@ex**") && !text.contains("example"));
         }
     }
 

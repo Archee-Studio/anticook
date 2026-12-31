@@ -1,0 +1,3 @@
+[cook] gpu-a100-s-made-up | Hardware: A100 | Shape: Standard | Variant: GPU | Status: BUSY (exec(train.py))
+  Last Execution: train.py at 2026-12-31 19:40:00
+[left] gpu-t4-s-made-up | Hardware: T4 | Shape: Standard | Variant: GPU | Status: IDLE

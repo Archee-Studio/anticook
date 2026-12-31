@@ -1,0 +1,11 @@
+{"timestamp": "2026-12-18T04:46:31.120000+00:00", "event_type": "session_created", "endpoint": "gpu-l4-s-made-up", "variant": "GPU", "accelerator": "L4", "machine_shape": "STANDARD"}
+{"timestamp": "2026-12-18T04:46:53.120000+00:00", "event_type": "execution", "code": "print(1)", "outputs": [], "cell_index": null, "cell_id": null}
+{"timestamp": "2026-12-18T04:47:06.120000+00:00", "event_type": "file_operation", "op": "upload", "local": "a.py", "remote": "/content/a.py"}
+{"timestamp": "2026-12-18T06:23:34.120000+00:00", "event_type": "session_terminated", "reason": "user_requested"}
+{"timestamp": "2026-12-19T04:00:00.120000+00:00", "event_type": "session_created", "endpoint": "gpu-t4-s-made-up", "variant": "GPU", "accelerator": "T4", "machine_shape": "STANDARD", "via": "run"}
+{"timestamp": "2026-12-19T04:05:00.120000+00:00", "event_type": "session_terminated", "reason": "run_failed"}
+{"timestamp": "2026-12-20T04:00:00.120000+00:00", "event_type": "session_created", "endpoint": "m-s-made-up", "variant": "DEFAULT", "accelerator": "NONE", "machine_shape": "STANDARD"}
+{"timestamp": "2026-12-20T04:10:00.120000+00:00", "event_type": "execution", "code": "print(1)", "outputs": [], "cell_index": null, "cell_id": null}
+{"timestamp": "2026-12-21T04:00:00.120000+00:00", "event_type": "session_terminated", "reason": "pruned"}
+{"timestamp": "2026-12-22T04:00:00.120000+00:00", "event_type": "session_created", "endpoint": "gpu-a100-s-made-up", "variant": "GPU", "accelerator": "A100", "machine_shape": "STANDARD"}
+{"timestamp": "2026-12-22T04:10:00.120000+00:00", "event_type": "execution", "code": "print(1)", "outputs": [], "cell_index": null, "cell_id": null}

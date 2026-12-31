@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -24,6 +24,7 @@ use crate::{
     mock,
     quota::{Account, GPUS, Status, Tool},
     reader::{Found, Reader},
+    runs::Run,
     tools::Mode,
 };
 
@@ -45,6 +46,7 @@ pub enum Hit {
     Tool(Tool),
     Order(usize),
     Gpu(usize),
+    Enter,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ pub struct View {
     pub new: Option<New>,
     pub picked: String,
     pub gpu: String,
+    pub rates: BTreeMap<String, f64>,
     copies: bool,
     pub mode: Mode,
     pub said: Option<String>,
@@ -97,7 +100,8 @@ impl View {
             filter: None,
             new: None,
             picked: "main".into(),
-            gpu: GPUS[0].into(),
+            gpu: GPUS[0].name.into(),
+            rates: BTreeMap::new(),
             copies: false,
             mode,
             said: None,
@@ -113,11 +117,34 @@ impl View {
 
     pub fn demo(scene: &str) -> Result<Self, String> {
         let status = mock::load(scene, Timestamp::now())?;
-        Ok(Self {
+        let mut view = Self {
             scene: mock::SCENES.iter().position(|(name, _)| *name == scene),
             picked: "lab".into(),
             ..Self::new(status, Mode::Auto)
-        })
+        };
+        view.learn();
+        Ok(view)
+    }
+
+    pub fn live(&self, run: &Run) -> bool {
+        let units =
+            self.labs().filter(|dish| dish.account.name == run.account).filter_map(|dish| dish.account.units.as_ref());
+        run.end.is_none() && units.flat_map(|units| &units.machines).any(|on| on.name.as_ref() == Some(&run.name))
+    }
+
+    pub fn rate(&self, gpu: &str) -> Option<(f64, bool)> {
+        let guess = || GPUS.iter().find(|known| known.name == gpu).map(|known| (known.rate, false));
+        self.rates.get(gpu).map(|rate| (*rate, true)).or_else(guess)
+    }
+
+    fn learn(&mut self) {
+        for units in self.status.accounts.iter().filter_map(|account| account.units.as_ref()) {
+            if let ([machine], 1) = (&units.machines[..], units.on)
+                && units.rate > 0.0
+            {
+                self.rates.insert(machine.kind.clone(), units.rate);
+            }
+        }
     }
 
     pub fn chosen(&self) -> Option<&Dish> {
@@ -144,6 +171,7 @@ impl View {
                     (self.status.news.offline, self.status.news.odds) = (true, Vec::new());
                 }
                 Found::News(news) => self.status.news = news,
+                Found::Runs(runs) => self.status.runs = runs,
                 Found::Account(new) => {
                     let Some(old) = self.status.accounts.iter_mut().find(|old| old.same(&new)) else { continue };
                     let (last, hidden) = (old.last, old.hidden);
@@ -156,6 +184,7 @@ impl View {
                 }
             }
         }
+        self.learn();
         self.status.at = Timestamp::now();
         let on_new = self.touched && self.on_new();
         let chosen = self.chosen().filter(|_| self.touched).map(|dish| dish.account.clone());
@@ -274,7 +303,7 @@ impl View {
         let (name, state) = (dish.account.name.clone(), dish.state);
         self.said = Some(match state {
             State::Cooked => format!("agents now use {name}, but it has no units"),
-            _ => format!("agents now use {name} on a {}; paste the copied line to yours", self.gpu),
+            _ => format!("agents now use {name} on a {}, command copied", self.gpu),
         });
         (self.picked, self.copies) = (name, true);
     }
@@ -352,8 +381,8 @@ impl View {
             KeyCode::Left => self.turn(-1),
             KeyCode::Right => self.turn(1),
             KeyCode::BackTab if self.filter == Some(Tool::Colab) => {
-                let at = GPUS.iter().position(|gpu| *gpu == self.gpu).map_or(0, |at| at + 1);
-                self.gpu = GPUS[at % GPUS.len()].into();
+                let at = GPUS.iter().position(|gpu| gpu.name == self.gpu).map_or(0, |at| at + 1);
+                self.gpu = GPUS[at % GPUS.len()].name.into();
             }
             KeyCode::BackTab => self.mode = if self.mode == Mode::Yolo { Mode::Auto } else { Mode::Yolo },
             KeyCode::Enter => return self.cook(sure),
@@ -409,7 +438,8 @@ impl View {
             Hit::Row(row) if row == self.cursor => return self.cook(sure),
             Hit::Row(row) => self.cursor = row,
             Hit::Mode(mode) => self.mode = mode,
-            Hit::Gpu(at) => self.gpu = GPUS[at].into(),
+            Hit::Enter => return self.cook(sure),
+            Hit::Gpu(at) => self.gpu = GPUS[at].name.into(),
             Hit::Order(at) => {
                 if self.follows(at) {
                     return self.cook(sure);
@@ -652,6 +682,7 @@ mod tests {
         let mode = view.mode;
         view.press(KeyCode::BackTab.into());
         assert_eq!((view.gpu.as_str(), view.mode), ("L4", mode));
+        assert!(GPUS.iter().any(|gpu| gpu.name == view.gpu));
         view.click(Hit::Filter(None));
         view.press(KeyCode::BackTab.into());
         assert!(view.gpu == "L4" && view.mode != mode);
@@ -666,6 +697,49 @@ mod tests {
         assert!(matches!(view.press(KeyCode::Char('2').into()), Some(End::Start(night)) if night.name == "night"));
         view.press(KeyCode::Char('9').into());
         assert_eq!(view.query, "9");
+    }
+
+    #[test]
+    fn a_rate_that_was_seen_replaces_the_guess() {
+        let view = demo();
+        assert_eq!(view.rates.iter().map(|(gpu, rate)| (gpu.as_str(), *rate)).collect::<Vec<_>>(), [("A100", 11.77)]);
+        assert_eq!(
+            (view.rate("A100"), view.rate("T4"), view.rate("V6E1")),
+            (Some((11.77, true)), Some((1.2, false)), None)
+        );
+    }
+
+    fn card(view: &View, name: &str) -> Vec<advice::Note> {
+        view.labs().find(|dish| dish.account.name == name).map(|dish| advice::notes(view, dish)).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_colab_account_shows_what_agents_did_with_it() {
+        let mut view = demo();
+        let names = |notes: Vec<advice::Note>| notes.into_iter().map(|note| note.name).collect::<Vec<_>>();
+        assert_eq!(names(card(&view, "lab")), ["cook", "eval", "sweep", "embed", "warmup"]);
+        assert_eq!(names(card(&view, "home")), ["notebook", "probe"]);
+        assert!(card(&view, "lab")[0].text.ends_with("train.py") && card(&view, "lab")[2].text.ends_with("failed"));
+        view.status.runs.clear();
+        let empty = card(&view, "home");
+        assert!(
+            empty[0].look == advice::Look::Button && empty[1..].iter().all(|note| note.look == advice::Look::Ghost)
+        );
+        assert_eq!(empty[1].text.trim(), "~1.2 units");
+        assert!(card(&view, "spare").iter().all(|note| note.look == advice::Look::Ghost));
+    }
+
+    #[test]
+    fn a_machine_that_does_nothing_is_called_out() {
+        let mut view = demo();
+        view.click(Hit::Filter(Some(Tool::Colab)));
+        assert!(advice::orders(&view)[0].why.contains("A100 on"));
+        for units in view.status.accounts.iter_mut().filter_map(|account| account.units.as_mut()) {
+            units.machines.iter_mut().for_each(|machine| machine.doing = Some(String::new()));
+        }
+        view.update(Vec::new());
+        assert!(advice::orders(&view)[0].why.contains("does nothing"));
+        assert!(card(&view, "lab")[0].text.contains("idle"));
     }
 
     #[test]

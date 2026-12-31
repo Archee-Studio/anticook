@@ -1,4 +1,6 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
+
+use jiff::Timestamp;
 
 use super::{Home, Trouble};
 use crate::{
@@ -34,9 +36,18 @@ pub fn machines(answer: &str) -> Vec<Machine> {
         let mut parts = rest.split(" | ");
         let id = parts.next()?.trim().to_owned();
         let kind = parts.find_map(|part| part.strip_prefix("Hardware: "))?.trim().to_owned();
-        Some(Machine { name: (name != "?").then(|| name.to_owned()), id, kind })
+        Some(Machine { name: (name != "?").then(|| name.to_owned()), id, kind, doing: None })
     };
     answer.lines().filter_map(machine).collect()
+}
+
+pub fn doing(answer: &str, name: &str) -> Option<String> {
+    let line = answer.lines().find(|line| line.trim().starts_with(&format!("[{name}] ")))?;
+    let said = line.split(" | ").find_map(|part| part.strip_prefix("Status: "))?.trim();
+    match said.strip_prefix("BUSY (").and_then(|said| said.strip_suffix(')')) {
+        Some(work) => Some(work.split_once('(').map_or(work, |(_, file)| file.trim_end_matches(')')).to_owned()),
+        None => (said == "IDLE").then(String::new),
+    }
 }
 
 pub fn email(answer: &str) -> Option<String> {
@@ -63,6 +74,7 @@ pub fn login(home: &Home) -> Result<Command, Trouble> {
     let mut command = build(home, if home.path.is_some() { "gcloud" } else { "colab" })?;
     if home.path.is_some() {
         command.args(["auth", "application-default", "login", SCOPES]);
+        command.env("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1");
     } else {
         command.arg("usage");
     }
@@ -94,6 +106,10 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
         })?;
     if found.on > 0 {
         found.machines = machines(&ask("sessions")?.out);
+        let said = ask("status").map(|said| said.out).unwrap_or_default();
+        for machine in &mut found.machines {
+            machine.doing = machine.name.as_ref().and_then(|name| doing(&said, name));
+        }
     }
     account.units = Some(found);
     account.email = match &home.known {
@@ -103,15 +119,33 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
     Ok(Quota::default())
 }
 
-pub fn on(words: &[String], gpu: &str) -> Vec<String> {
+fn called(script: Option<&String>) -> String {
+    let stem = script.and_then(|path| Path::new(path).file_stem()?.to_str()).unwrap_or("lab");
+    let clean: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(12).collect();
+    let part = Timestamp::now().as_nanosecond() / 1000 % 0x10000;
+    format!("{}-{part:04x}", clean.trim_matches('-').to_lowercase()).trim_start_matches('-').to_owned()
+}
+
+pub fn on(words: &[String], gpu: &str) -> (Vec<String>, Option<String>) {
     let mut words = words.to_vec();
-    let rents = matches!(words.first().map(String::as_str), Some("run" | "new"));
-    let own = words.iter().skip(1).take_while(|word| !word.ends_with(".py"));
-    let said = own.into_iter().any(|word| ["--gpu", "--tpu", "--help", "-h"].iter().any(|flag| word.starts_with(flag)));
-    if rents && !said {
+    let own = words.iter().take_while(|word| !word.ends_with(".py")).count();
+    let said = |flags: &[&str]| words[..own].iter().any(|word| flags.iter().any(|flag| word.starts_with(flag)));
+    if !matches!(words.first().map(String::as_str), Some("run" | "new")) || said(&["--help", "-h"]) {
+        return (words, None);
+    }
+    let picks = !said(&["--gpu", "--tpu"]);
+    let named = words[..own].iter().enumerate().find_map(|(at, word)| match word.as_str() {
+        "-s" | "--session" => words.get(at + 1).cloned(),
+        _ => word.strip_prefix("--session=").or_else(|| word.strip_prefix("-s")).map(str::to_owned),
+    });
+    let name = named.clone().unwrap_or_else(|| called(words.get(own)));
+    if named.is_none() {
+        words.splice(1..1, ["-s".into(), name.clone()]);
+    }
+    if picks {
         words.splice(1..1, ["--gpu".into(), gpu.into()]);
     }
-    words
+    (words, Some(name))
 }
 
 #[cfg(test)]
@@ -123,6 +157,15 @@ mod tests {
         let read = units(include_str!("../../answers/colab-0.8.1.txt"));
         assert_eq!(read, Ok(Units { left: 1840.25, rate: 11.77, on: 2, machines: Vec::new() }));
         assert!(units("Current balance: plenty").is_err() && units("").is_err());
+    }
+
+    #[test]
+    fn a_status_says_what_a_machine_is_doing() {
+        let said = include_str!("../../answers/colab-0.8.1-status.txt");
+        assert_eq!(doing(said, "cook").as_deref(), Some("train.py"));
+        assert_eq!(doing(said, "left").as_deref(), Some(""));
+        assert_eq!(doing(said, "other"), None);
+        assert_eq!(doing("[x] y | Status: BUSY (repl)", "x").as_deref(), Some("repl"));
     }
 
     #[test]
@@ -160,17 +203,23 @@ mod tests {
     }
 
     #[test]
-    fn the_picked_gpu_goes_in_unless_the_agent_named_one() {
+    fn the_picked_gpu_and_a_name_go_in_unless_the_agent_said_them() {
         let said = |line: &str| {
             let words: Vec<String> = line.split(' ').map(str::to_owned).collect();
-            on(&words, "L4").join(" ")
+            let (words, name) = on(&words, "L4");
+            (words.join(" "), name)
         };
-        assert_eq!(said("run train.py --gpu 1"), "run --gpu L4 train.py --gpu 1");
-        assert_eq!(said("new -s work"), "new --gpu L4 -s work");
-        for kept in
-            ["run --gpu=T4 train.py", "new -s work --tpu V6E1", "exec -s work -f step.py", "usage", "run --help"]
-        {
-            assert_eq!(said(kept), kept);
+        let (line, name) = said("run My_Train.py --gpu 1");
+        let name = name.unwrap_or_default();
+        assert!(name.starts_with("my-train-") && name.len() == 13, "{name}");
+        assert_eq!(line, format!("run --gpu L4 -s {name} My_Train.py --gpu 1"));
+        assert!(said("new").1.is_some_and(|name| name.starts_with("lab-")));
+        assert_eq!(said("new -s work"), ("new --gpu L4 -s work".into(), Some("work".into())));
+        for kept in ["run --gpu=T4 --session=work train.py", "new -s work --tpu V6E1", "new --tpu V6E1 -swork"] {
+            assert_eq!(said(kept), (kept.into(), Some("work".into())));
+        }
+        for kept in ["exec -s work -f step.py", "usage", "run --help"] {
+            assert_eq!(said(kept), (kept.into(), None));
         }
     }
 }

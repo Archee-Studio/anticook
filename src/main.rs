@@ -9,6 +9,7 @@ use anticook::{
     quota::{Account, Status, Tool},
     reader::Reader,
     report::report,
+    runs::Start,
     screen::{End, View, font::Font, run},
     shell::find,
     store::{Picks, Store},
@@ -166,11 +167,15 @@ fn lab(store: &Store, words: &[String]) -> Result<ExitCode, String> {
         let gone = format!("there is no colab {}; pick an account on the colab tab of cook", picks.colab);
         return Err(if find("colab").is_some() { gone } else { "colab is not installed".into() });
     };
+    let (words, name) = colab::on(words, &picks.gpu);
+    if let Some(name) = name {
+        store.note_start(&Start { at: Timestamp::now(), name, home: home.path.clone() }).map_err(told)?;
+    }
     if let Some(mut status) = store.status() {
         forget(&mut status, home.tool, &home.name);
         store.keep_status(&status).map_err(told)?;
     }
-    begin(home.start(picks.mode, &colab::on(words, &picks.gpu)).map_err(told)?)
+    begin(home.start(picks.mode, &words).map_err(told)?)
 }
 
 fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
@@ -190,6 +195,7 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         (view.font, view.waiting, view.said) = (Font::here(), reader.left() > 0, said.take());
         view.picked.clone_from(&picks.colab);
         view.gpu.clone_from(&picks.gpu);
+        view.rates.clone_from(&picks.rates);
         view.filter = tab.take();
         view.sift();
         let end = run(&mut view, Some(&mut reader), &|name, gpu| {
@@ -197,11 +203,11 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         })
         .map_err(told)?;
         drop(reader);
-        picks = Picks { mode: view.mode, last: picks.last, ..store.picks() };
+        picks = Picks { mode: view.mode, last: picks.last, rates: view.rates.clone(), ..store.picks() };
         if let End::Stop(account) = &end {
             forget(&mut view.status, account.tool, &account.name);
-            tab = Some(account.tool);
         }
+        tab = view.filter;
         picks.hidden = view.status.accounts.iter().filter(|account| account.hidden).map(Account::title).collect();
         if let End::Start(account) = &end {
             picks.last = Some((account.tool, account.name.clone()));

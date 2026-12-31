@@ -3,7 +3,22 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-pub const GPUS: [&str; 5] = ["T4", "L4", "G4", "A100", "H100"];
+use crate::runs::Run;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gpu {
+    pub name: &'static str,
+    pub memory: u32,
+    pub rate: f64,
+}
+
+const fn gpu(name: &'static str, memory: u32, rate: f64) -> Gpu {
+    Gpu { name, memory, rate }
+}
+
+pub const GPUS: [Gpu; 5] =
+    [gpu("T4", 16, 1.2), gpu("L4", 24, 1.9), gpu("A100", 40, 7.0), gpu("G4", 96, 12.0), gpu("H100", 80, 18.0)];
+
 pub const WEEK: i64 = 7 * 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +40,10 @@ impl Tool {
             Tool::Agy => "agy",
             Tool::Colab => "colab",
         }
+    }
+
+    pub fn title(self) -> &'static str {
+        if self == Tool::Agy { "antigravity" } else { self.name() }
     }
 
     pub fn folder(self) -> &'static str {
@@ -84,6 +103,14 @@ pub struct Machine {
     pub name: Option<String>,
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+}
+
+impl Machine {
+    pub fn idle(&self) -> bool {
+        self.doing.as_ref().is_some_and(String::is_empty)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,14 +222,16 @@ pub struct Status {
     pub version: u32,
     pub at: Timestamp,
     pub news: News,
+    #[serde(default)]
+    pub runs: Vec<Run>,
     pub accounts: Vec<Account>,
 }
 
-pub fn masked(email: &str) -> String {
+pub fn masked(email: &str, hide: char) -> String {
     let (name, place) = email.split_once('@').unwrap_or((email, ""));
     let (first, last) = (name.chars().next(), name.chars().skip(1).last());
     let place = place.chars().take(2);
-    first.into_iter().chain(['…']).chain(last).chain(['@']).chain(place).chain(['…']).collect()
+    first.into_iter().chain([hide; 2]).chain(last).chain(['@']).chain(place).chain([hide; 2]).collect()
 }
 
 pub fn minutes(from: Timestamp, to: Timestamp) -> i64 {
@@ -229,8 +258,8 @@ mod tests {
 
     #[test]
     fn a_masked_email_shows_its_ends_only() {
-        assert_eq!(masked("chef@example.com"), "c…f@ex…");
-        assert_eq!(masked("c@example.com"), "c…@ex…");
-        assert_eq!(masked("chef"), "c…f@…");
+        assert_eq!(masked("chef@example.com", '•'), "c••f@ex••");
+        assert_eq!(masked("c@example.com", '*'), "c**@ex**");
+        assert_eq!(masked("chef", '•'), "c••f@••");
     }
 }
