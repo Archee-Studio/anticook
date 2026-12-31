@@ -206,8 +206,8 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         picks = Picks { mode: view.mode, last: picks.last, rates: view.rates.clone(), ..store.picks() };
         if let End::Stop(account) = &end {
             forget(&mut view.status, account.tool, &account.name);
-            tab = Some(account.tool);
         }
+        tab = view.filter;
         picks.hidden = view.status.accounts.iter().filter(|account| account.hidden).map(Account::title).collect();
         if let End::Start(account) = &end {
             picks.last = Some((account.tool, account.name.clone()));

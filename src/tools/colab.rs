@@ -74,6 +74,7 @@ pub fn login(home: &Home) -> Result<Command, Trouble> {
     let mut command = build(home, if home.path.is_some() { "gcloud" } else { "colab" })?;
     if home.path.is_some() {
         command.args(["auth", "application-default", "login", SCOPES]);
+        command.env("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1");
     } else {
         command.arg("usage");
     }

@@ -50,8 +50,8 @@ impl Note {
         Self { name: name.into(), kind: String::new(), bar: None, text: text.into(), look: Look::Plain }
     }
 
-    fn enter(text: impl Into<String>) -> Self {
-        Self { look: Look::Button, ..Self::say("Enter", text) }
+    fn enter(does: &str, text: &str) -> Self {
+        Self { look: Look::Button, ..Self::say(format!("Enter  {does}"), text) }
     }
 
     fn bar(name: impl Into<String>, share: f64, color: Color, text: String) -> Self {
@@ -274,8 +274,8 @@ fn ghosts(view: &View, dish: &Dish) -> Vec<Note> {
         text: format!("{:>6} units", few(rate * hours, false)),
         look: Look::Ghost,
     };
-    let does = if dish.account.name == view.picked { "copy" } else { "pick it, copy" };
-    let ready = (dish.state != State::Cooked).then(|| Note::enter(format!("{does}  cook colab run train.py")));
+    let does = if dish.account.name == view.picked { "copy" } else { "pick, copy" };
+    let ready = (dish.state != State::Cooked).then(|| Note::enter(does, "cook colab run train.py"));
     ready.into_iter().chain([("an hour", 1.0), ("a night", 8.0), ("a day", 24.0)].map(ghost)).collect()
 }
 
@@ -358,8 +358,8 @@ pub fn notes(view: &View, dish: &Dish) -> Vec<Note> {
             notes.extend(instead(view, dish));
         }
         (State::Out, _) => {
-            notes.push(Note::enter("signs in, your other logins stay as they are"));
-            notes.push(Note::say("Delete", "hides it, its folder stays"));
+            notes.push(Note::enter("sign in", "opens your browser, your other logins stay as they are"));
+            notes.push(Note::say(" Delete  hide", "its folder stays"));
             notes.extend(instead(view, dish).filter(|_| dish.account.tool != Tool::Colab));
             return notes;
         }
