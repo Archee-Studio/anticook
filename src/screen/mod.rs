@@ -302,7 +302,7 @@ impl View {
         let (name, state) = (dish.account.name.clone(), dish.state);
         self.said = Some(match state {
             State::Cooked => format!("agents now use {name}, but it has no units"),
-            _ => format!("agents now use {name} on a {}; paste the copied line to yours", self.gpu),
+            _ => format!("agents now use {name} on a {}, command copied", self.gpu),
         });
         (self.picked, self.copies) = (name, true);
     }
