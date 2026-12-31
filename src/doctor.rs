@@ -7,6 +7,7 @@ use crate::{
     screen::font::Font,
     shell::{Shell, find},
     store::Picks,
+    tools::colab,
     tools::{Home, homes},
 };
 
@@ -49,7 +50,8 @@ fn short(path: &Path) -> String {
 
 fn version(tool: Tool, shell: &Shell) -> Result<String, String> {
     let home = Home { tool, name: "main".into(), path: None, known: None };
-    let ask = || shell.ask(home.command().ok()?.arg("--version"), "", 0).ok();
+    let ask =
+        || shell.ask(home.command().ok()?.arg(if tool == Tool::Colab { "version" } else { "--version" }), "", 0).ok();
     let said = ask().ok_or("does not start")?;
     let number = |word: &&str| word.starts_with(|first: char| first.is_ascii_digit()) && word.contains('.');
     said.out.split_whitespace().find(number).map(str::to_owned).ok_or_else(|| "does not say its version".into())
@@ -67,7 +69,8 @@ fn accounts(report: &mut Report, read: &[(Account, u128)], picks: &Picks) {
         match &account.trouble {
             Some(trouble) => report.fault(&name, trouble),
             None => {
-                let plan = account.plan.as_deref().unwrap_or("plan unknown");
+                let units = account.units.as_ref().map(|units| format!("{:.0} units", units.left));
+                let plan = units.or(account.plan.clone()).unwrap_or("plan unknown".into());
                 report.say("ok", &name, &format!("{plan}, read in {:.1}s", *took as f64 / 1000.0));
             }
         }
@@ -109,6 +112,14 @@ pub fn doctor(picks: &Picks) -> (String, bool) {
         }
     }
     accounts(&mut report, &read, picks);
+    if find("colab").is_some() {
+        if find("gcloud").is_none() {
+            report.say("note", "gcloud", "not installed; you need it to add another colab account");
+        }
+        if !colab::key() {
+            report.say("note", "ssh key", "none in ~/.ssh; colab needs one: ssh-keygen -t ed25519");
+        }
+    }
     if find("curl").is_none() {
         report.fault("curl", "not installed, so there is no news about resets");
     }

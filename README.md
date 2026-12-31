@@ -25,10 +25,14 @@ You pay for Claude Code, Codex and Antigravity by the week, and what you don't u
 | Left, Right | choose a tool |
 | Shift+Tab | auto or yolo, remembered |
 | Enter | cook |
-| Delete | hide an account that is signed out |
+| Delete | hide an account that is signed out, stop a Colab machine |
 | Esc | clear the search, then quit |
 
 **Yolo starts the tool with its permission checks off.** `cook` begins in auto and changes only when you do.
+
+In the bar, full gray is used, open circles go at your present pace, and red or white is wasted. The line is now, and it moves right.
+
+With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed there is a `colab` tab too: the units left, what is on, and a GPU with a shell on Enter.
 
 [How it decides what goes first](docs/order.md) · [How it reads your quota](docs/reading.md) · [More than one account](docs/accounts.md)
 
@@ -38,7 +42,7 @@ You pay for Claude Code, Codex and Antigravity by the week, and what you don't u
 
 It is early. We use it on macOS. On Linux and Windows the tests pass, but nobody has worked with it there for a day yet, so [tell us what broke](https://github.com/Archee-Studio/anticook/issues).
 
-With a [Nerd Font](https://www.nerdfonts.com) you get icons and round dots, without one plain text. If it guesses wrong, set `COOK_FONT` to `rich` or `plain`.
+With a [Nerd Font](https://www.nerdfonts.com) you get icons and round dots, without one plain text. If it guesses wrong, set `COOK_FONT` to `rich` or `plain`. It follows your terminal between light and dark.
 
 ## Leftovers
 
@@ -48,4 +52,4 @@ We got new kitchens and forgot the habit. A week of an agent's work is a strange
 
 So look in the fridge first. Then cook something for somebody.
 
-<sub>Claude Code, Codex and Antigravity belong to Anthropic, OpenAI and Google. None of them made or endorses this tool.</sub>
+<sub>Claude Code, Codex, Antigravity and Colab belong to Anthropic, OpenAI and Google. None of them made or endorses this tool.</sub>

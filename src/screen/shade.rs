@@ -12,6 +12,29 @@ pub const LIGHT: Color = Color::Rgb(0xfb, 0xf0, 0xe6);
 pub const CRIMSON: Color = Color::Rgb(0xdc, 0x14, 0x3c);
 pub const STEEL: Color = Color::Rgb(0xb2, 0xbb, 0xcd);
 
+pub const AMBER: Color = Color::Rgb(0xdd, 0xae, 0x55);
+
+const PAPER: [(Color, Color); 10] = [
+    (GROUND, Color::Rgb(0xf8, 0xf4, 0xef)),
+    (RAISED, Color::Rgb(0xeb, 0xe4, 0xdc)),
+    (FAINT, Color::Rgb(0xc6, 0xbd, 0xb5)),
+    (ASH, Color::Rgb(0x92, 0x89, 0x82)),
+    (STONE, Color::Rgb(0x6c, 0x64, 0x5f)),
+    (BONE, Color::Rgb(0x38, 0x32, 0x30)),
+    (LIGHT, Color::Rgb(0x17, 0x13, 0x12)),
+    (CRIMSON, Color::Rgb(0xc4, 0x10, 0x35)),
+    (STEEL, Color::Rgb(0x4d, 0x61, 0x8a)),
+    (AMBER, Color::Rgb(0x9c, 0x6a, 0x0c)),
+];
+
+pub fn light(buf: &mut Buffer) {
+    let paper = |color: Color| PAPER.iter().find(|(dark, _)| *dark == color).map_or(color, |(_, light)| *light);
+    for cell in &mut buf.content {
+        let ink = if cell.bg == CRIMSON { GROUND } else { cell.fg };
+        (cell.fg, cell.bg) = (paper(ink), paper(cell.bg));
+    }
+}
+
 pub fn full() -> bool {
     let has = |name: &str, any: &[&str]| {
         env::var(name).is_ok_and(|value| any.iter().any(|known| value.to_lowercase().contains(known)))

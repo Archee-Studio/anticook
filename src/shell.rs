@@ -15,6 +15,7 @@ use std::{
 #[derive(Debug, Clone, Default)]
 pub struct Shell {
     stop: Arc<AtomicBool>,
+    gentle: bool,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +32,10 @@ impl Shell {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    pub fn gentle(&self) -> Self {
+        Self { gentle: true, ..self.clone() }
+    }
+
     pub fn ask(&self, command: &mut Command, input: &str, lines: usize) -> io::Result<Said> {
         let mut child = command
             .current_dir(env::temp_dir())
@@ -39,6 +44,9 @@ impl Shell {
             .stderr(Stdio::piped())
             .spawn()?;
         let said = self.listen(&mut child, input, lines);
+        if self.gentle && said.is_err() {
+            return said;
+        }
         let _ = child.kill();
         let _ = child.wait();
         said
@@ -138,6 +146,18 @@ mod tests {
         let said = Shell::default().ask(&mut sh(r#"read a; echo '{"id":0}'; echo '{"id":1}'; sleep 9"#), "go\n", 2)?;
         assert!(said.out.contains("\"id\":1") && start.elapsed() < Duration::from_secs(5));
         Ok(())
+    }
+
+    #[test]
+    fn a_gentle_question_is_left_to_finish() -> io::Result<()> {
+        let shell = Shell::default();
+        let mark = env::temp_dir().join(format!("cook-gentle-{}", std::process::id()));
+        let mut late = sh("sleep 0.3; touch \"$1\"");
+        late.arg("sh").arg(&mark);
+        shell.stop();
+        assert!(shell.gentle().ask(&mut late, "", 0).is_err());
+        thread::sleep(Duration::from_millis(900));
+        std::fs::remove_file(mark)
     }
 
     #[test]

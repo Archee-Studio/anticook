@@ -1,9 +1,10 @@
 use jiff::Timestamp;
 
-use crate::quota::{Account, Banked, News, Pool, Status, minutes, span};
+use crate::quota::{Account, Banked, News, Pool, Status, Tool, Units, minutes, span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
+    On,
     Cook,
     Cooked,
     Reading,
@@ -14,6 +15,7 @@ pub enum State {
 impl State {
     pub fn text(self) -> &'static str {
         match self {
+            State::On => "ON",
             State::Cook => "COOK",
             State::Cooked => "COOKED",
             State::Reading => "reading",
@@ -73,7 +75,8 @@ impl Dish {
     }
 
     fn score(&self) -> f64 {
-        self.plate.as_ref().map_or(0.0, |plate| plate.score)
+        let units = self.account.units.as_ref().map_or(0.0, |units| units.left);
+        self.plate.as_ref().map_or(units, |plate| plate.score)
     }
 
     fn back(&self) -> i64 {
@@ -155,7 +158,24 @@ fn bank(news: &News, account: &Account, plate: Option<&Plate>, now: Timestamp) -
     (count > 0).then_some(Bank { count, minutes: left, now: !free_first && (empty || last_call) })
 }
 
+fn lab(units: &Units) -> State {
+    match units {
+        Units { on: 1.., .. } => State::On,
+        Units { left, .. } if *left < 1.0 => State::Cooked,
+        _ => State::Cook,
+    }
+}
+
 fn why(account: &Account, state: State, plate: Option<&Plate>) -> String {
+    if let Some(units) = account.units.as_ref().filter(|_| account.signed_in) {
+        let ends =
+            units.lasts().map_or("free".into(), |at| format!("{:.1} units an hour, empty in {}", units.rate, span(at)));
+        return match state {
+            State::On => format!("{} on, {ends}", units.kinds()),
+            State::Cooked => "no units left".into(),
+            _ => format!("{:.0} units, nothing is on", units.left),
+        };
+    }
     let Some(plate) = plate.filter(|_| account.signed_in) else {
         return match state {
             State::Out => "signed out; Enter signs in, Delete hides it".into(),
@@ -192,6 +212,7 @@ pub fn rank(status: &Status) -> Vec<Dish> {
             let plate = (!plates.is_empty()).then(|| plates.swap_remove(at));
             let state = match &plate {
                 _ if !account.signed_in && !account.reading => State::Out,
+                None if account.units.is_some() => account.units.as_ref().map_or(State::Unread, lab),
                 None if account.reading => State::Reading,
                 None => State::Unread,
                 Some(plate) => plate.state,
@@ -209,7 +230,7 @@ pub fn rank(status: &Status) -> Vec<Dish> {
         })
         .collect();
     dishes.sort_by(|a, b| {
-        let class = |dish: &Dish| (!dish.pinned, dish.state, !dish.hurry);
+        let class = |dish: &Dish| (dish.account.tool == Tool::Colab, !dish.pinned, dish.state, !dish.hurry);
         class(a).cmp(&class(b)).then_with(|| match a.state {
             State::Cooked => {
                 let now = |dish: &Dish| !dish.bank.is_some_and(|bank| bank.now);
@@ -246,7 +267,10 @@ mod tests {
         let rows = dishes("rush");
         assert_eq!(rows[0].name(), "claude work");
         assert_eq!((rows[1].name(), rows[1].hurry), ("codex lab".into(), true));
-        assert_eq!(rows.last().map(|row| row.state), Some(State::Out));
+        let mut agents = rows.iter().filter(|row| row.account.tool != Tool::Colab);
+        assert_eq!(agents.next_back().map(|row| row.state), Some(State::Out));
+        let labs = rows[rows.len() - 3..].iter().map(|row| (row.account.tool, row.state)).collect::<Vec<_>>();
+        assert_eq!(labs, [State::On, State::Cook, State::Cooked].map(|state| (Tool::Colab, state)));
     }
 
     #[test]

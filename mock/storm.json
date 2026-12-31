@@ -396,6 +396,25 @@
       "trouble": "no quota in the answer",
       "pools": [],
       "banked": []
+    },
+    {
+      "tool": "colab",
+      "name": "home",
+      "email": "grocer@example.com",
+      "plan": null,
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [],
+      "banked": [],
+      "units": {
+        "left": 200,
+        "rate": 0,
+        "on": 0,
+        "machines": []
+      }
     }
   ]
 }

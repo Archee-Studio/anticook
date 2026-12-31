@@ -7,12 +7,13 @@ use anticook::{
     reader::Reader,
     screen::{End, View, font::Font, run},
     store::{Picks, Store},
-    tools::{Home, homes},
+    tools::{Home, Trouble, colab, homes},
 };
+use jiff::Timestamp;
 
 const HELP: &str = "cook [-- WORDS FOR THE TOOL]
 cook doctor
-cook name claude|codex|agy OLD NEW
+cook name claude|codex|agy|colab OLD NEW
 
 Lists your Claude Code, Codex and Antigravity accounts and starts the one you pick.
 
@@ -21,7 +22,8 @@ name          call an account something else in the list
 --scene NAME  made-up accounts: rush, storm, last-call, closed, morning, smoke; F3 shows the next
 --version     say which cook this is
 
-COOK_FONT=rich or COOK_FONT=plain overrides what it finds out about your font.";
+COOK_FONT=rich or COOK_FONT=plain overrides what it finds out about your font.
+COOK_THEME=light or COOK_THEME=dark overrides what your terminal says.";
 
 #[derive(Default)]
 struct Asked {
@@ -77,7 +79,8 @@ fn ended(end: Result<ExitCode, String>) -> ExitCode {
 }
 
 fn name(store: &Store, tool: &str, old: &str, new: &str) -> Result<(), String> {
-    let tool = Tool::ALL.into_iter().find(|known| known.name() == tool).ok_or("the tools are claude, codex and agy")?;
+    let tool =
+        Tool::ALL.into_iter().find(|known| known.name() == tool).ok_or("the tools are claude, codex, agy and colab")?;
     if new.is_empty() || !new.chars().all(letter) {
         return Err("a name is made of small letters, digits and -".into());
     }
@@ -124,14 +127,22 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
         keep(store, &picks, None);
         return Ok(ExitCode::SUCCESS);
     }
-    let mut said = None;
+    let (mut said, mut tab) = (None, None);
     loop {
         let (mut reader, status) = Reader::start(store.status(), &picks);
         let mut view = View::new(status, picks.mode);
         (view.font, view.waiting, view.said) = (Font::here(), reader.left() > 0, said.take());
+        view.filter = tab.take();
+        view.sift();
         let end = run(&mut view, Some(&mut reader)).map_err(told)?;
         drop(reader);
         picks = Picks { mode: view.mode, last: picks.last, ..store.picks() };
+        if let End::Open(account, ..) | End::Stop(account) = &end {
+            for old in view.status.accounts.iter_mut().filter(|old| old.same(account)) {
+                old.read_at = Timestamp::UNIX_EPOCH;
+            }
+            tab = Some(account.tool);
+        }
         picks.hidden = view.status.accounts.iter().filter(|account| account.hidden).map(Account::title).collect();
         if let End::Start(account) = &end {
             picks.last = Some((account.tool, account.name.clone()));
@@ -142,10 +153,44 @@ fn open(store: &Store, asked: Asked) -> Result<ExitCode, String> {
             End::Start(account) => return begin(Home::of(&account).start(view.mode, &asked.rest).map_err(told)?),
             End::Login(account) => Ok(Home::of(&account)),
             End::New(tool, name) => add(tool, &name),
+            End::Open(account, machine, gpu) => {
+                said = Some(shell(&account, &machine, gpu).unwrap_or_else(|err| err.to_string()));
+                continue;
+            }
+            End::Stop(account) => {
+                said = Some(stop(&account).unwrap_or_else(|err| err.to_string()));
+                continue;
+            }
         };
-        let run = |mut command: Command| Ok(command.status()?.success());
-        said = Some(home.and_then(|home| sign_in(&home, run)).unwrap_or_else(|err| err.to_string()));
+        said = Some(home.and_then(|home| sign_in(&home, run_it)).unwrap_or_else(|err| err.to_string()));
     }
+}
+
+fn run_it(mut command: Command) -> Result<bool, Trouble> {
+    Ok(command.status()?.success())
+}
+
+fn shell(account: &Account, machine: &str, gpu: Option<&str>) -> Result<String, Trouble> {
+    let name = account.title();
+    if !run_it(colab::open(&Home::of(account), machine, gpu)?)? {
+        eprintln!("\nEnter goes back to cook");
+        std::io::stdin().read_line(&mut String::new())?;
+    }
+    Ok(format!("back from {name}; a machine stays on until Delete stops it"))
+}
+
+fn stop(account: &Account) -> Result<String, Trouble> {
+    let (name, home) = (account.title(), Home::of(account));
+    let machines = account.units.as_ref().map_or(&[][..], |units| &units.machines);
+    if machines.is_empty() {
+        return Ok(format!("colab did not say what is on for {name}; stop it at colab.research.google.com"));
+    }
+    for machine in machines {
+        if !run_it(colab::stop(&home, machine)?)? {
+            return Ok(format!("{name} did not stop; look at colab.research.google.com"));
+        }
+    }
+    Ok(format!("{name} is stopped"))
 }
 
 fn keep(store: &Store, picks: &Picks, status: Option<&Status>) {

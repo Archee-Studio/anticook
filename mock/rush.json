@@ -392,6 +392,69 @@
       "trouble": "no quota in the answer",
       "pools": [],
       "banked": []
+    },
+    {
+      "tool": "colab",
+      "name": "lab",
+      "email": "grocer@example.com",
+      "plan": null,
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [],
+      "banked": [],
+      "units": {
+        "left": 1840.25,
+        "rate": 11.77,
+        "on": 1,
+        "machines": [
+          {
+            "name": "cook",
+            "id": "made-up",
+            "kind": "A100"
+          }
+        ]
+      }
+    },
+    {
+      "tool": "colab",
+      "name": "home",
+      "email": "patron@example.com",
+      "plan": null,
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [],
+      "banked": [],
+      "units": {
+        "left": 200,
+        "rate": 0,
+        "on": 0,
+        "machines": []
+      }
+    },
+    {
+      "tool": "colab",
+      "name": "spare",
+      "email": "sous@example.com",
+      "plan": null,
+      "signed_in": true,
+      "login_until": null,
+      "last": false,
+      "read_at": "2026-12-31T12:59:00Z",
+      "trouble": null,
+      "pools": [],
+      "banked": [],
+      "units": {
+        "left": 0,
+        "rate": 0,
+        "on": 0,
+        "machines": []
+      }
     }
   ]
 }
