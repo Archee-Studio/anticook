@@ -82,6 +82,12 @@ mod tests {
         let (program, mut all) = (fs::canonicalize(program).unwrap_or_default(), Vec::new());
         text(&program, &mut all);
         if all.starts_with(b"#!") {
+            let script = String::from_utf8_lossy(&all).into_owned();
+            let words = script.lines().skip(1).flat_map(|line| line.split(['"', '\'', ' ']));
+            words
+                .map(Path::new)
+                .filter(|path| path.is_absolute() && path.is_file())
+                .for_each(|path| text(path, &mut all));
             let root = program.ancestors().nth(2).map(|root| root.join("lib")).unwrap_or_default();
             for python in fs::read_dir(root).into_iter().flatten().flatten() {
                 text(&python.path().join("site-packages/colab_cli"), &mut all);

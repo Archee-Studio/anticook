@@ -125,7 +125,7 @@ impl Store {
     fn turn(&self) -> io::Result<Option<File>> {
         let Some(folder) = &self.folder else { return Ok(None) };
         fs::create_dir_all(folder)?;
-        let file = secret().create(true).append(true).open(folder.join("picks.lock"))?;
+        let file = secret().create(true).write(true).truncate(false).open(folder.join("picks.lock"))?;
         let _ = file.lock();
         Ok(Some(file))
     }
