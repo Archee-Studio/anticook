@@ -60,35 +60,268 @@ const SCOPES: &str = concat!(
     "https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory",
 );
 
-pub fn units(answer: &str) -> Result<Units, Trouble> {
-    let number = |name: &str| {
-        let rest = answer.lines().find_map(|line| line.trim().strip_prefix(name));
-        rest.and_then(|rest| rest.trim().split([' ', '/']).next()?.parse::<f64>().ok())
-            .filter(|number| number.is_finite())
-            .ok_or_else(|| Trouble(format!("the answer has a new shape: no {name}")))
+const POW10: [f64; 16] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+    10_000_000_000.0,
+    100_000_000_000.0,
+    1_000_000_000_000.0,
+    10_000_000_000_000.0,
+    100_000_000_000_000.0,
+    1_000_000_000_000_000.0,
+];
+
+#[inline(always)]
+fn trim_start_str(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b > b' ' && b < 0x80 {
+            return &text[i..];
+        }
+        if b == b' ' || b == b'\t' {
+            i += 1;
+        } else if b >= 0x80 || (0x09..=0x0d).contains(&b) {
+            return text[i..].trim_start();
+        } else {
+            break;
+        }
+    }
+    &text[i..]
+}
+
+#[inline(always)]
+fn trim_str(text: &str) -> &str {
+    let text = trim_start_str(text);
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let b = bytes[end - 1];
+        if b > b' ' && b < 0x80 {
+            return &text[..end];
+        }
+        if b == b' ' || b == b'\t' {
+            end -= 1;
+        } else if b >= 0x80 || (0x09..=0x0d).contains(&b) {
+            return text[..end].trim_end();
+        } else {
+            break;
+        }
+    }
+    &text[..end]
+}
+
+#[inline(always)]
+fn split_once_bracket_space(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b' ' {
+            return Some((&text[..i], &text[i + 2..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn split_once_pipe(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'|' && bytes[i - 1] == b' ' && bytes[i + 1] == b' ' {
+            return Some((&text[..i - 1], &text[i + 2..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn split_once_pipe_prefix<'a>(text: &'a str, after_pipe: &[u8]) -> Option<(&'a str, &'a str)> {
+    let bytes = text.as_bytes();
+    let need = after_pipe.len();
+    let mut i = 1;
+    while i + need < bytes.len() {
+        if bytes[i] == b'|' && bytes[i - 1] == b' ' && &bytes[i + 1..i + 1 + need] == after_pipe {
+            return Some((&text[..i - 1], &text[i + 1 + need..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn parse_pos_f64(bytes: &[u8]) -> Option<f64> {
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    let mut mantissa = 0u64;
+    let mut digits = 0usize;
+    let mut int_digits = 0usize;
+    while i < bytes.len() {
+        let d = bytes[i].wrapping_sub(b'0');
+        if d >= 10 {
+            break;
+        }
+        int_digits += 1;
+        if digits > 0 || d != 0 {
+            digits += 1;
+            if digits > 15 {
+                return None;
+            }
+            mantissa = mantissa * 10 + u64::from(d);
+        }
+        i += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() {
+            let d = bytes[i].wrapping_sub(b'0');
+            if d >= 10 {
+                break;
+            }
+            frac_digits += 1;
+            if digits > 0 || d != 0 {
+                digits += 1;
+                if digits > 15 {
+                    return None;
+                }
+                mantissa = mantissa * 10 + u64::from(d);
+            }
+            i += 1;
+        }
+        if frac_digits == 0 || frac_digits >= POW10.len() {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'/' {
+        return None;
+    }
+    Some((mantissa as f64) / POW10[frac_digits])
+}
+
+#[cold]
+#[inline(never)]
+fn missing_number(name: &str) -> Trouble {
+    Trouble(format!("the answer has a new shape: no {name}"))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_number_slow(rest: &str, name: &str) -> Result<f64, Trouble> {
+    let rest = rest.trim();
+    let end = rest.bytes().position(|b| b == b' ' || b == b'/').unwrap_or(rest.len());
+    let token = &rest[..end];
+    if let Ok(number) = token.parse::<f64>()
+        && number.is_finite()
+    {
+        return Ok(number);
+    }
+    Err(missing_number(name))
+}
+
+#[inline(always)]
+fn parse_number(found: Option<&str>, name: &str) -> Result<f64, Trouble> {
+    let Some(rest) = found else {
+        return Err(missing_number(name));
     };
+    if let Some(number) = parse_pos_f64(rest.as_bytes()) {
+        return Ok(number);
+    }
+    parse_number_slow(rest, name)
+}
+
+pub fn units(answer: &str) -> Result<Units, Trouble> {
+    let mut left = None;
+    let mut rate = None;
+    let mut on = None;
+    for raw in answer.split('\n') {
+        let line = trim_start_str(raw.strip_suffix('\r').unwrap_or(raw));
+        match line.as_bytes().first() {
+            Some(b'C') if left.is_none() => {
+                if let Some(rest) = line.strip_prefix("Current balance:") {
+                    left = Some(rest);
+                    if rate.is_some() && on.is_some() {
+                        break;
+                    }
+                }
+            }
+            Some(b'U') if rate.is_none() => {
+                if let Some(rest) = line.strip_prefix("Usage rate:") {
+                    rate = Some(rest);
+                    if left.is_some() && on.is_some() {
+                        break;
+                    }
+                }
+            }
+            Some(b'A') if on.is_none() => {
+                if let Some(rest) = line.strip_prefix("Active assignments:") {
+                    on = Some(rest);
+                    if left.is_some() && rate.is_some() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(Units {
-        left: number("Current balance:")?.max(0.0),
-        rate: number("Usage rate:")?.max(0.0),
-        on: number("Active assignments:")?.max(0.0) as usize,
+        left: parse_number(left, "Current balance:")?.max(0.0),
+        rate: parse_number(rate, "Usage rate:")?.max(0.0),
+        on: parse_number(on, "Active assignments:")?.max(0.0) as usize,
         machines: Vec::new(),
     })
 }
 
 pub fn machines(answer: &str) -> Vec<Machine> {
-    let machine = |line: &str| {
-        let (name, rest) = line.trim().strip_prefix('[')?.split_once("] ")?;
-        let mut parts = rest.split(" | ");
-        let id = parts.next()?.trim().to_owned();
-        let kind = parts.find_map(|part| part.strip_prefix("Hardware: "))?.trim().to_owned();
-        Some(Machine { name: (name != "?").then(|| name.to_owned()), id, kind, doing: None })
-    };
-    answer.lines().filter_map(machine).collect()
+    let mut found = Vec::new();
+    for raw in answer.split('\n') {
+        let line = trim_start_str(raw.strip_suffix('\r').unwrap_or(raw));
+        let Some(after) = line.strip_prefix('[') else { continue };
+        let Some((name, rest)) = split_once_bracket_space(after) else { continue };
+        let Some((id, rest)) = split_once_pipe(rest) else { continue };
+        let kind_rest = if let Some(kind) = rest.strip_prefix("Hardware: ") {
+            kind
+        } else {
+            let Some((_, kind)) = split_once_pipe_prefix(rest, b" Hardware: ") else { continue };
+            kind
+        };
+        let kind = split_once_pipe(kind_rest).map_or(kind_rest, |(kind, _)| kind);
+        if found.is_empty() {
+            found.reserve_exact(2);
+        }
+        found.push(Machine {
+            name: (name != "?").then(|| name.to_owned()),
+            id: trim_str(id).to_owned(),
+            kind: trim_str(kind).to_owned(),
+            doing: None,
+        });
+    }
+    found
 }
 
 pub fn doing(answer: &str, name: &str) -> Option<String> {
-    let line = answer.lines().find(|line| line.trim().starts_with(&format!("[{name}] ")))?;
-    let said = line.split(" | ").find_map(|part| part.strip_prefix("Status: "))?.trim();
+    let rest = answer.split('\n').find_map(|raw| {
+        let line = trim_start_str(raw.strip_suffix('\r').unwrap_or(raw));
+        line.strip_prefix('[')?.strip_prefix(name)?.strip_prefix("] ")
+    })?;
+    let (_, status) = split_once_pipe_prefix(rest, b" Status: ")?;
+    let said = trim_str(split_once_pipe(status).map_or(status, |(part, _)| part));
     match said.strip_prefix("BUSY (").and_then(|said| said.strip_suffix(')')) {
         Some(work) => Some(work.split_once('(').map_or(work, |(_, file)| file.trim_end_matches(')')).to_owned()),
         None => (said == "IDLE").then(String::new),
@@ -96,8 +329,12 @@ pub fn doing(answer: &str, name: &str) -> Option<String> {
 }
 
 pub fn email(answer: &str) -> Option<String> {
-    let email = answer.lines().find_map(|line| line.trim().strip_prefix("Email:"))?.trim();
-    email.contains('@').then(|| email.to_owned())
+    let rest = answer.split('\n').find_map(|raw| {
+        let line = trim_start_str(raw.strip_suffix('\r').unwrap_or(raw));
+        (line.as_bytes().first() == Some(&b'E')).then(|| line.strip_prefix("Email:")).flatten()
+    })?;
+    let email = trim_str(rest);
+    email.as_bytes().contains(&b'@').then(|| email.to_owned())
 }
 
 pub fn build(home: &Home, program: &str) -> Result<Command, Trouble> {

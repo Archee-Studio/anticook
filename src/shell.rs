@@ -1,5 +1,9 @@
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use std::{
-    env,
+    env, fmt,
     io::{self, Read, Write},
     path::{self, Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -25,8 +29,15 @@ pub struct Said {
 }
 
 const PATIENCE: Duration = Duration::from_secs(30);
+const POLL_MIN: Duration = Duration::from_millis(1);
 const BEAT: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_secs(1);
+
+enum Piece {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    Done,
+}
 
 impl Shell {
     pub fn stop(&self) {
@@ -60,21 +71,63 @@ impl Shell {
             stdin = None;
         }
         let (send, hear) = mpsc::channel();
+        let mut open = 0usize;
         if let Some(pipe) = child.stdout.take() {
+            open += 1;
             follow(pipe, true, send.clone());
         }
         if let Some(pipe) = child.stderr.take() {
-            follow(pipe, false, send);
+            open += 1;
+            follow(pipe, false, send.clone());
         }
+        drop(send);
         let (start, mut out, mut err) = (Instant::now(), Vec::new(), Vec::new());
-        let mut ended = None;
-        loop {
+        let (mut scanned, mut answered, mut ended) = (0usize, 0usize, None);
+        let mut wait = POLL_MIN;
+        while open > 0 {
             if self.stop.load(Ordering::Relaxed) || start.elapsed() > PATIENCE {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
             }
-            match hear.recv_timeout(BEAT) {
-                Ok((true, bytes)) => out.extend(bytes),
-                Ok((false, bytes)) => err.extend(bytes),
+            match hear.recv_timeout(wait) {
+                Ok(Piece::Out(bytes)) => {
+                    wait = POLL_MIN;
+                    let start_at = out.len();
+                    if out.is_empty() {
+                        out = bytes;
+                    } else {
+                        out.extend_from_slice(&bytes);
+                    }
+                    if !input.is_empty()
+                        && answered < lines
+                        && let Some(rel) = out[start_at..].iter().rposition(|byte| *byte == b'\n')
+                    {
+                        let whole = start_at + rel;
+                        answered += answers_up_to(&out[scanned..whole], lines - answered);
+                        scanned = whole + 1;
+                    }
+                    if !input.is_empty() && answered >= lines {
+                        break;
+                    }
+                }
+                Ok(Piece::Err(bytes)) => {
+                    wait = POLL_MIN;
+                    if err.is_empty() {
+                        err = bytes;
+                    } else {
+                        err.extend_from_slice(&bytes);
+                    }
+                    if !input.is_empty() && answered >= lines {
+                        break;
+                    }
+                }
+                Ok(Piece::Done) => {
+                    wait = POLL_MIN;
+                    open -= 1;
+                    if open == 0 {
+                        let _ = child.try_wait()?;
+                        break;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if ended.is_none() && child.try_wait()?.is_some() {
                         ended = Some(Instant::now());
@@ -82,18 +135,18 @@ impl Shell {
                     if ended.is_some_and(|at| at.elapsed() > GRACE) {
                         break;
                     }
-                    continue;
+                    wait = (wait * 2).min(BEAT);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            if !input.is_empty() && answers(&out) >= lines {
-                break;
-            }
         }
         drop(stdin);
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        Ok(Said { out: text(&out), err: text(&err) })
+        Ok(Said { out: text(out), err: text(err) })
     }
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 #[cfg(unix)]
@@ -106,31 +159,262 @@ fn alone(command: &mut Command) -> &mut Command {
     command
 }
 
-fn answers(out: &[u8]) -> usize {
-    let whole = out.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
-    let known = |line: &&[u8]| {
-        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|line| {
-            line["type"] == "control_response" || line.get("id").is_some() && line.get("method").is_none()
-        })
-    };
-    out[..whole].split(|byte| *byte == b'\n').filter(known).count()
+enum Key {
+    Type,
+    Id,
+    Method,
+    Other,
 }
 
-fn follow(mut pipe: impl Read + Send + 'static, out: bool, send: mpsc::Sender<(bool, Vec<u8>)>) {
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Field;
+        impl<'de> Visitor<'de> for Field {
+            type Value = Key;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "type" => Key::Type,
+                    "id" => Key::Id,
+                    "method" => Key::Method,
+                    _ => Key::Other,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(Field)
+    }
+}
+
+struct IsControlResponse(bool);
+
+impl<'de> Deserialize<'de> for IsControlResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Kind;
+        impl<'de> Visitor<'de> for Kind {
+            type Value = IsControlResponse;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(value == "control_response"))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsControlResponse(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(IsControlResponse(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(IsControlResponse(false))
+            }
+        }
+        deserializer.deserialize_any(Kind)
+    }
+}
+
+struct Answer(bool);
+
+impl<'de> Deserialize<'de> for Answer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = Answer;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut control, mut has_id, mut has_method) = (false, false, false);
+                while let Some(key) = map.next_key::<Key>()? {
+                    match key {
+                        Key::Type => control = map.next_value::<IsControlResponse>()?.0,
+                        Key::Id => {
+                            map.next_value::<IgnoredAny>()?;
+                            has_id = true;
+                        }
+                        Key::Method => {
+                            map.next_value::<IgnoredAny>()?;
+                            has_method = true;
+                        }
+                        Key::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Answer(control || has_id && !has_method))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn is_answer(line: &[u8]) -> bool {
+    let trimmed = line.trim_ascii_start();
+    if trimmed.first() != Some(&b'{') {
+        return false;
+    }
+    if !trimmed.contains(&b'\\') && !has_bytes(trimmed, b"\"id\"") && !has_bytes(trimmed, b"control_response") {
+        return false;
+    }
+    serde_json::from_slice::<Answer>(line).is_ok_and(|answer| answer.0)
+}
+
+fn answers_up_to(whole: &[u8], limit: usize) -> usize {
+    let mut found = 0;
+    for line in whole.split(|byte| *byte == b'\n') {
+        if is_answer(line) {
+            found += 1;
+            if found >= limit {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn follow(mut pipe: impl Read + Send + 'static, out: bool, send: mpsc::Sender<Piece>) {
     thread::spawn(move || {
-        let mut bytes = [0; 16384];
+        let mut bytes = [0; 8192];
+        let mut open = true;
         while let Ok(count @ 1..) = pipe.read(&mut bytes) {
-            let _ = send.send((out, bytes[..count].to_vec()));
+            if open {
+                let piece = if out { Piece::Out(bytes[..count].to_vec()) } else { Piece::Err(bytes[..count].to_vec()) };
+                open = send.send(piece).is_ok();
+            }
+        }
+        if open {
+            let _ = send.send(Piece::Done);
         }
     });
 }
 
+#[cfg(unix)]
 pub fn find(program: &str) -> Option<PathBuf> {
-    let ends: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
-    env::split_paths(&env::var_os("PATH")?)
-        .filter_map(|folder| path::absolute(folder).ok())
-        .flat_map(|folder| ends.iter().map(move |end| folder.join(program).with_extension(end)))
-        .find(|path| runs(path))
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let paths = env::var_os("PATH")?;
+    let prog_bytes = program.as_bytes();
+    if prog_bytes.starts_with(b"/") {
+        let candidate = Path::new(program);
+        return runs(candidate).then(|| candidate.to_path_buf());
+    }
+    let raw = paths.as_bytes();
+    let mut seen: [&[u8]; 32] = [&[]; 32];
+    let mut seen_len = 0usize;
+    let mut buf = [0u8; 512];
+    let mut overflow = PathBuf::new();
+    for folder in raw.split(|&byte| byte == b':') {
+        if seen[..seen_len].contains(&folder) {
+            continue;
+        }
+        if seen_len < seen.len() {
+            seen[seen_len] = folder;
+            seen_len += 1;
+        }
+        let needed = folder.len().checked_add(prog_bytes.len()).and_then(|n| n.checked_add(1));
+        if let Some(cap) = needed
+            && cap <= buf.len()
+        {
+            let mut len = 0usize;
+            if !folder.is_empty() {
+                buf[..folder.len()].copy_from_slice(folder);
+                len = folder.len();
+                if !folder.ends_with(b"/") {
+                    buf[len] = b'/';
+                    len += 1;
+                }
+            }
+            buf[len..len + prog_bytes.len()].copy_from_slice(prog_bytes);
+            len += prog_bytes.len();
+            let raw_path = OsStr::from_bytes(&buf[..len]);
+            if runs(Path::new(raw_path)) {
+                return finish(PathBuf::from(raw_path));
+            }
+        } else {
+            overflow.clear();
+            if !folder.is_empty() {
+                overflow.push(OsStr::from_bytes(folder));
+            }
+            overflow.push(program);
+            if runs(&overflow) {
+                return finish(overflow);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub fn find(program: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    let mut candidate = PathBuf::new();
+    #[cfg(windows)]
+    let has_end = ["exe", "cmd", "bat"]
+        .iter()
+        .any(|end| Path::new(program).extension().is_some_and(|ext| ext.eq_ignore_ascii_case(end)));
+    #[cfg(windows)]
+    let mut name = std::ffi::OsString::new();
+    for folder in env::split_paths(&paths) {
+        #[cfg(windows)]
+        {
+            if has_end {
+                candidate.clear();
+                candidate.push(&folder);
+                candidate.push(program);
+                if runs(&candidate) {
+                    return finish(candidate);
+                }
+            } else {
+                for end in ["exe", "cmd", "bat"] {
+                    name.clear();
+                    name.push(program);
+                    name.push(".");
+                    name.push(end);
+                    candidate.clear();
+                    candidate.push(&folder);
+                    candidate.push(&name);
+                    if runs(&candidate) {
+                        return finish(candidate);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            candidate.clear();
+            candidate.push(&folder);
+            candidate.push(program);
+            if runs(&candidate) {
+                return finish(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn finish(candidate: PathBuf) -> Option<PathBuf> {
+    if candidate.is_absolute() { Some(candidate) } else { path::absolute(candidate).ok() }
 }
 
 #[cfg(unix)]
@@ -272,6 +556,45 @@ pub(crate) mod tests {
         let said = Shell::default().ask(&mut Command::new(find("tool").unwrap_or_default()), "", 0)?;
         assert_eq!(said.out, "here\n");
         Ok(())
+    }
+
+    #[test]
+    fn answer_matching_handles_json_edge_cases() {
+        for yes in [
+            r#"{"id":0}"#.as_bytes(),
+            br#"{"id":null}"#,
+            br#"{"type":"control_response"}"#,
+            br#"{"type":"control_response","method":"ask"}"#,
+            br#"{"type":"other","type":"control_response"}"#,
+            br#"{"type":"control_\u0072esponse"}"#,
+            br#"{"\u0069d":1}"#,
+            br#"{"type":123,"id":1}"#,
+            br#"{"type":true,"id":1}"#,
+            br#"{"type":null,"id":1}"#,
+            br#"{"type":1.5,"id":1}"#,
+            br#"{"type":-1,"id":1}"#,
+            br#"{"type":[1,{"a":2}],"id":1}"#,
+            br#"{"type":{"a":1},"id":1}"#,
+            b"  {\"id\":1}\r",
+        ] {
+            assert!(is_answer(yes), "{}", String::from_utf8_lossy(yes));
+        }
+        for no in [
+            b"".as_slice(),
+            b"not json",
+            b"[]",
+            b"123",
+            br#"{"id":1,"method":"may I"}"#,
+            br#"{"id":1,"method":null}"#,
+            br#"{"method":"note","params":{"id":1}}"#,
+            br#"{"type":"control_response","type":"other"}"#,
+            br#"{"id":1} trailing"#,
+            br#"{"id":1"#,
+        ] {
+            assert!(!is_answer(no), "{}", String::from_utf8_lossy(no));
+        }
+        assert_eq!(answers_up_to(b"{\"id\":0}\n\n{\"id\":1}\n{\"id\":2}", 2), 2);
+        assert_eq!(answers_up_to(b"{\"id\":0}\n\n{\"id\":1}\n{\"id\":2}", 5), 3);
     }
 
     #[test]

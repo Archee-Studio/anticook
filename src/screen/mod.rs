@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use ratatui::{
 };
 
 use crate::{
-    burn::{Dish, State, rank},
+    burn::{Dish, State, rank, rank_into},
     login::letter,
     mock,
     quota::{Account, GPUS, Status, Tool, minutes},
@@ -25,7 +25,7 @@ pub mod advice;
 pub mod font;
 #[cfg(test)]
 mod look;
-mod morph;
+pub mod morph;
 pub mod page;
 pub mod pen;
 pub mod shade;
@@ -120,11 +120,97 @@ fn within(tab: Option<Tool>, tool: Tool) -> bool {
     tab.map_or(tool != Tool::Colab, |tab| tab == tool)
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack.len() >= needle.len()
+        && haystack.as_bytes().windows(needle.len()).any(|part| part.eq_ignore_ascii_case(needle))
+}
+
+fn matches_ascii_query(account: &Account, query: &str) -> bool {
+    let tool = account.tool.name();
+    let name = account.name.as_str();
+    let plan = account.plan.as_deref().unwrap_or_default();
+    let email = account.email.as_deref().unwrap_or_default();
+    query.split_whitespace().all(|word| {
+        let needle = word.as_bytes();
+        contains_ascii_ci(tool, needle)
+            || contains_ascii_ci(name, needle)
+            || contains_ascii_ci(plan, needle)
+            || contains_ascii_ci(email, needle)
+    })
+}
+
+fn matches_unicode_query(account: &Account, words: &[&str]) -> bool {
+    let tool = account.tool.name();
+    let name = account.name.to_lowercase();
+    let plan = account.plan.as_deref().map(str::to_lowercase);
+    let email = account.email.as_deref().map(str::to_lowercase);
+    words.iter().all(|word| {
+        tool.contains(word)
+            || name.contains(word)
+            || plan.as_deref().is_some_and(|text| text.contains(word))
+            || email.as_deref().is_some_and(|text| text.contains(word))
+    })
+}
+
+fn reorder_by_keys<T>(items: &mut [T], keys: &[usize]) {
+    let n = items.len();
+    if n <= 1 || keys.len() != n {
+        return;
+    }
+    let mut stack_order = [0usize; 64];
+    let mut spill_order = Vec::new();
+    let order: &mut [usize] = if n <= 64 {
+        for (i, slot) in stack_order[..n].iter_mut().enumerate() {
+            *slot = i;
+        }
+        &mut stack_order[..n]
+    } else {
+        spill_order.extend(0..n);
+        &mut spill_order[..]
+    };
+    order.sort_by_key(|&i| keys[i]);
+    if order.iter().enumerate().all(|(i, &src)| i == src) {
+        return;
+    }
+    for i in 0..n {
+        let mut target = order[i];
+        if target == i {
+            continue;
+        }
+        let mut cur = i;
+        while target != i {
+            items.swap(cur, target);
+            order[cur] = cur;
+            cur = target;
+            target = order[cur];
+        }
+        order[cur] = cur;
+    }
+}
+
+fn apply_account(old: &mut Account, new: Account) {
+    let (last, hidden) = (old.last, old.hidden);
+    let kept = !old.quota.pools.is_empty() || (old.units.is_some() && new.units.is_none());
+    if new.trouble.is_some() && kept {
+        (old.reading, old.trouble) = (false, new.trouble);
+    } else {
+        *old = new;
+    }
+    (old.last, old.hidden) = (last, hidden);
+}
+
 impl View {
     pub fn new(status: Status, mode: Mode) -> Self {
         let (all, now) = (rank(&status), status.at);
+        let row_count = all.iter().filter(|dish| within(None, dish.account.tool)).count();
+        let mut rows = Vec::with_capacity(row_count);
+        for dish in &all {
+            if within(None, dish.account.tool) {
+                rows.push(dish.clone());
+            }
+        }
         Self {
-            rows: all.iter().filter(|dish| within(None, dish.account.tool)).cloned().collect(),
+            rows,
             all,
             status,
             cursor: 0,
@@ -171,9 +257,14 @@ impl View {
     }
 
     pub fn live(&self, run: &Run) -> bool {
-        let units =
-            self.labs().filter(|dish| dish.account.name == run.account).filter_map(|dish| dish.account.units.as_ref());
-        run.end.is_none() && units.flat_map(|units| &units.machines).any(|on| on.name.as_ref() == Some(&run.name))
+        if run.end.is_some() {
+            return false;
+        }
+        self.labs()
+            .filter(|dish| dish.account.name == run.account)
+            .filter_map(|dish| dish.account.units.as_ref())
+            .flat_map(|units| &units.machines)
+            .any(|on| on.name.as_ref() == Some(&run.name))
     }
 
     pub fn rate(&self, gpu: &str) -> Option<(f64, bool)> {
@@ -186,7 +277,11 @@ impl View {
             if let ([machine], 1) = (&units.machines[..], units.on)
                 && units.rate > 0.0
             {
-                self.rates.insert(machine.kind.clone(), units.rate);
+                if let Some(slot) = self.rates.get_mut(machine.kind.as_str()) {
+                    *slot = units.rate;
+                } else {
+                    self.rates.insert(machine.kind.clone(), units.rate);
+                }
             }
         }
     }
@@ -204,46 +299,146 @@ impl View {
     }
 
     pub fn tools(&self) -> Vec<Tool> {
-        let lab = self.status.accounts.iter().any(|account| account.tool == Tool::Colab);
-        Tool::ALL.into_iter().filter(|tool| *tool != Tool::Colab || lab).collect()
+        let mut out = Vec::with_capacity(Tool::ALL.len());
+        out.extend_from_slice(&[Tool::Claude, Tool::Codex, Tool::Agy]);
+        if self.status.accounts.iter().any(|account| account.tool == Tool::Colab) {
+            out.push(Tool::Colab);
+        }
+        out
     }
 
     pub fn update(&mut self, found: Vec<Found>) {
-        let letter = self.mail().and_then(|at| advice::orders(self).into_iter().nth(at));
-        for found in found {
-            match found {
-                Found::News(news) if news.offline => {
-                    (self.status.news.offline, self.status.news.odds) = (true, Vec::new());
+        let letter = self.inbox.filter(|_| self.sees).and_then(|at| {
+            let (len, orders) = advice::orders_ref(self);
+            let order = orders[..len].get(at)?.as_ref()?;
+            let open = order.open()?;
+            Some((matches!(order.action, advice::OrderAction::Renew(_)), open.tool, open.name.clone()))
+        });
+        let acc_len = self.status.accounts.len();
+        let found_len = found.len();
+        let use_map =
+            found_len > 16 && acc_len > 16 && found.iter().filter(|item| matches!(item, Found::Account(_))).count() > 2;
+        if use_map {
+            let mut stack_targets = [usize::MAX; 64];
+            let mut spill_targets = Vec::new();
+            let targets: &mut [usize] = if found_len <= 64 {
+                &mut stack_targets[..found_len]
+            } else {
+                spill_targets.resize(found_len, usize::MAX);
+                &mut spill_targets[..]
+            };
+            {
+                let mut by_key: HashMap<(u8, &str), usize> = HashMap::with_capacity(acc_len);
+                for (at, old) in self.status.accounts.iter().enumerate() {
+                    by_key.entry((old.tool as u8, old.name.as_str())).or_insert(at);
                 }
-                Found::News(news) => self.status.news = news,
-                Found::Runs(runs) => self.status.runs = runs,
-                Found::Account(new) => {
-                    let Some(old) = self.status.accounts.iter_mut().find(|old| old.same(&new)) else { continue };
-                    let (last, hidden) = (old.last, old.hidden);
-                    let kept = !old.quota.pools.is_empty() || (old.units.is_some() && new.units.is_none());
-                    if new.trouble.is_some() && kept {
-                        (old.reading, old.trouble) = (false, new.trouble);
-                    } else {
-                        *old = *new;
+                for (item, slot) in found.iter().zip(targets.iter_mut()) {
+                    if let Found::Account(new) = item
+                        && let Some(&at) = by_key.get(&(new.tool as u8, new.name.as_str()))
+                    {
+                        *slot = at;
                     }
-                    (old.last, old.hidden) = (last, hidden);
+                }
+            }
+            for (item, &target) in found.into_iter().zip(targets.iter()) {
+                match item {
+                    Found::News(news) if news.offline => {
+                        (self.status.news.offline, self.status.news.odds) = (true, Vec::new());
+                    }
+                    Found::News(news) => self.status.news = news,
+                    Found::Runs(runs) => self.status.runs = runs,
+                    Found::Account(new) => {
+                        if let Some(old) = self.status.accounts.get_mut(target) {
+                            apply_account(old, *new);
+                        }
+                    }
+                }
+            }
+        } else {
+            for found in found {
+                match found {
+                    Found::News(news) if news.offline => {
+                        (self.status.news.offline, self.status.news.odds) = (true, Vec::new());
+                    }
+                    Found::News(news) => self.status.news = news,
+                    Found::Runs(runs) => self.status.runs = runs,
+                    Found::Account(new) => {
+                        if let Some(old) = self.status.accounts.iter_mut().find(|old| old.same(&new)) {
+                            apply_account(old, *new);
+                        }
+                    }
                 }
             }
         }
         self.learn();
         self.status.at = Timestamp::now();
         let on_new = self.touched && self.on_new();
-        let chosen = self.chosen().filter(|_| self.touched).map(|dish| dish.account.clone());
-        let mut all = rank(&self.status);
-        if self.touched {
-            all.sort_by_key(|dish| {
-                self.all.iter().position(|old| old.account.same(&dish.account)).unwrap_or(usize::MAX)
-            });
+        let chosen = self.chosen().filter(|_| self.touched).map(|dish| (dish.account.tool, dish.account.name.clone()));
+        if self.touched && !self.all.is_empty() && acc_len > 1 {
+            if acc_len <= 64 {
+                let mut old_pos = [usize::MAX; 64];
+                for (at, dish) in self.all.iter().enumerate() {
+                    let (tool, name) = (dish.account.tool, dish.account.name.as_str());
+                    if let Some(s_idx) =
+                        self.status.accounts.iter().position(|acc| acc.tool == tool && acc.name == name)
+                        && old_pos[s_idx] == usize::MAX
+                    {
+                        old_pos[s_idx] = at;
+                    }
+                }
+                rank_into(&self.status, &mut self.all);
+                let all_len = self.all.len();
+                if all_len > 1 {
+                    let mut stack_keys = [usize::MAX; 64];
+                    let mut spill_keys = Vec::new();
+                    let keys: &mut [usize] = if all_len <= 64 {
+                        &mut stack_keys[..all_len]
+                    } else {
+                        spill_keys.resize(all_len, usize::MAX);
+                        &mut spill_keys[..]
+                    };
+                    for (dish, slot) in self.all.iter().zip(keys.iter_mut()) {
+                        let (tool, name) = (dish.account.tool, dish.account.name.as_str());
+                        if let Some(s_idx) =
+                            self.status.accounts.iter().position(|acc| acc.tool == tool && acc.name == name)
+                        {
+                            *slot = old_pos[s_idx];
+                        }
+                    }
+                    reorder_by_keys(&mut self.all, keys);
+                }
+            } else {
+                let mut status_idx: HashMap<(u8, &str), usize> = HashMap::with_capacity(acc_len);
+                for (at, account) in self.status.accounts.iter().enumerate() {
+                    status_idx.entry((account.tool as u8, account.name.as_str())).or_insert(at);
+                }
+                let mut old_pos = vec![usize::MAX; acc_len];
+                for (at, dish) in self.all.iter().enumerate() {
+                    if let Some(&s_idx) = status_idx.get(&(dish.account.tool as u8, dish.account.name.as_str()))
+                        && old_pos[s_idx] == usize::MAX
+                    {
+                        old_pos[s_idx] = at;
+                    }
+                }
+                rank_into(&self.status, &mut self.all);
+                let all_len = self.all.len();
+                if all_len > 1 {
+                    let mut keys = Vec::with_capacity(all_len);
+                    for dish in &self.all {
+                        let key = status_idx
+                            .get(&(dish.account.tool as u8, dish.account.name.as_str()))
+                            .map_or(usize::MAX, |&s_idx| old_pos[s_idx]);
+                        keys.push(key);
+                    }
+                    reorder_by_keys(&mut self.all, &keys);
+                }
+            }
+        } else {
+            rank_into(&self.status, &mut self.all);
         }
-        self.all = all;
         self.sift();
-        if let Some(chosen) = chosen {
-            match self.rows.iter().position(|dish| dish.account.same(&chosen)) {
+        if let Some((tool, name)) = chosen {
+            match self.rows.iter().position(|dish| dish.account.tool == tool && dish.account.name == name) {
                 Some(at) => self.cursor = at,
                 None => (self.name, self.sure) = (None, None),
             }
@@ -251,15 +446,20 @@ impl View {
         if on_new {
             self.cursor = self.rows.len();
         }
-        if let Some((letter, account)) = letter.and_then(|letter| Some((letter.renews, letter.open?))) {
-            let same = |order: &advice::Order| {
-                order.renews == letter && order.open.as_ref().is_some_and(|open| open.same(&account))
+        if let Some((renews, tool, name)) = letter {
+            let same = |order: &advice::OrderRef<'_>| {
+                matches!(order.action, advice::OrderAction::Renew(_)) == renews
+                    && order.open().is_some_and(|open| open.tool == tool && open.name == name)
             };
-            let orders = advice::orders(self);
-            let before = self.inbox.filter(|at| orders.get(*at).is_some_and(same));
-            self.inbox = before.or_else(|| orders.iter().position(same));
-            if self.inbox.is_none() {
-                self.choose(&account);
+            let (len, orders) = advice::orders_ref(self);
+            let slice = &orders[..len];
+            let before = self.inbox.filter(|at| slice.get(*at).and_then(Option::as_ref).is_some_and(same));
+            self.inbox = before.or_else(|| slice.iter().position(|order| order.as_ref().is_some_and(same)));
+            if self.inbox.is_none()
+                && let Some(row) =
+                    self.rows.iter().position(|dish| dish.account.tool == tool && dish.account.name == name)
+            {
+                (self.cursor, self.touched) = (row, true);
             }
         }
     }
@@ -276,27 +476,51 @@ impl View {
     }
 
     pub fn shown(&self) -> Option<&Dish> {
-        let Some(at) = self.mail() else { return self.chosen() };
-        let account = advice::orders(self).into_iter().nth(at)?.open?;
-        self.all.iter().find(|dish| dish.account.same(&account))
+        let Some(at) = self.inbox.filter(|_| self.sees) else { return self.chosen() };
+        let (len, orders) = advice::orders_ref(self);
+        let Some(account) = orders[..len].get(at).and_then(Option::as_ref).and_then(advice::OrderRef::open) else {
+            return self.chosen();
+        };
+        let (tool, name) = (account.tool, account.name.as_str());
+        self.all.iter().find(|dish| dish.account.tool == tool && dish.account.name == name)
     }
 
-    fn letters(&self) -> Vec<usize> {
-        let orders = advice::orders(self);
-        (0..orders.len()).filter(|at| self.sees && orders[*at].open.is_some()).collect()
+    fn letters(&self) -> (usize, [usize; 2]) {
+        if !self.sees {
+            return (0, [0, 0]);
+        }
+        let (len, orders) = advice::orders_ref(self);
+        let mut out = [0usize; 2];
+        let mut count = 0usize;
+        for (at, order) in orders[..len].iter().enumerate() {
+            if order.as_ref().is_some_and(|order| order.open().is_some()) {
+                out[count] = at;
+                count += 1;
+            }
+        }
+        (count, out)
     }
 
     fn up(&mut self) {
         match self.mail() {
-            Some(at) => self.inbox = self.letters().into_iter().rfind(|other| *other < at).or(Some(at)),
-            None if self.cursor == 0 => self.inbox = self.letters().pop(),
+            Some(at) => {
+                let (count, letters) = self.letters();
+                self.inbox = letters[..count].iter().copied().rfind(|other| *other < at).or(Some(at));
+            }
+            None if self.cursor == 0 => {
+                let (count, letters) = self.letters();
+                self.inbox = letters[..count].last().copied();
+            }
             None => self.cursor -= 1,
         }
     }
 
     fn down(&mut self) {
         match self.mail() {
-            Some(at) => self.inbox = self.letters().into_iter().find(|other| *other > at),
+            Some(at) => {
+                let (count, letters) = self.letters();
+                self.inbox = letters[..count].iter().copied().find(|other| *other > at);
+            }
             None => self.cursor = (self.cursor + 1).min(self.end()),
         }
     }
@@ -310,20 +534,41 @@ impl View {
     }
 
     pub fn sift(&mut self) {
-        let words: Vec<String> = self.query.to_lowercase().split_whitespace().map(str::to_owned).collect();
-        let fits = |dish: &&Dish| {
-            let account = &dish.account;
-            let text = format!(
-                "{} {} {} {}",
-                account.tool.name(),
-                account.name,
-                account.plan.as_deref().unwrap_or_default(),
-                account.email.as_deref().unwrap_or_default()
-            )
-            .to_lowercase();
-            within(self.filter, account.tool) && words.iter().all(|word| text.contains(word))
+        let filter = self.filter;
+        let mut len = 0usize;
+        let mut put = |dish: &Dish| {
+            if let Some(slot) = self.rows.get_mut(len) {
+                slot.clone_from(dish);
+            } else {
+                self.rows.push(dish.clone());
+            }
+            len += 1;
         };
-        self.rows = self.all.iter().filter(fits).cloned().collect();
+        if self.query.is_empty() {
+            for dish in &self.all {
+                if within(filter, dish.account.tool) {
+                    put(dish);
+                }
+            }
+        } else if self.query.is_ascii() {
+            let query = self.query.as_str();
+            for dish in &self.all {
+                if within(filter, dish.account.tool) && matches_ascii_query(&dish.account, query) {
+                    put(dish);
+                }
+            }
+        } else {
+            let lower = self.query.to_lowercase();
+            let words: Vec<&str> = lower.split_whitespace().collect();
+            for dish in &self.all {
+                if within(filter, dish.account.tool)
+                    && (words.is_empty() || matches_unicode_query(&dish.account, &words))
+                {
+                    put(dish);
+                }
+            }
+        }
+        self.rows.truncate(len);
         self.cursor = self.cursor.min(self.end());
     }
 
@@ -442,13 +687,20 @@ impl View {
     }
 
     fn opens(&self, at: usize) -> bool {
-        self.sees && advice::orders(self).get(at).is_some_and(|order| order.open.is_some())
+        if !self.sees {
+            return false;
+        }
+        let (len, orders) = advice::orders_ref(self);
+        orders[..len].get(at).and_then(Option::as_ref).is_some_and(|order| order.open().is_some())
     }
 
     fn follow(&mut self, at: usize, sure: bool) -> Option<End> {
-        let order = advice::orders(self).into_iter().nth(at)?;
-        let account = order.open?;
-        if order.renews {
+        let (account, renews) = {
+            let (len, orders) = advice::orders_ref(self);
+            let order = orders[..len].get(at)?.as_ref()?;
+            (order.open()?.clone(), matches!(order.action, advice::OrderAction::Renew(_)))
+        };
+        if renews {
             return self.login(account);
         }
         let sure = sure && self.chosen().is_some_and(|dish| dish.account.same(&account));
@@ -759,28 +1011,45 @@ fn serve(
         stage.point(view.over.at.and_then(|spot| stage::under(&hits, spot)).is_some_and(|hit| hit != Hit::Card))?;
         let Some(event) = stage.next(if view.alive { FRAME } else { TICK })? else { continue };
         active = Instant::now();
-        let before = (view.picked.clone(), view.gpu.clone());
-        let end = match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => view.press(key),
+        let (end, changed) = match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::BackTab | KeyCode::F(3) | KeyCode::Char('1'..='9')) {
+                    let before = (view.picked.clone(), view.gpu.clone());
+                    let end = view.press(key);
+                    (end, (&view.picked, &view.gpu) != (&before.0, &before.1))
+                } else {
+                    (view.press(key), false)
+                }
+            }
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp if view.cursor == 0 => None,
-                MouseEventKind::ScrollUp => view.press(KeyCode::Up.into()),
-                MouseEventKind::ScrollDown => view.press(KeyCode::Down.into()),
+                MouseEventKind::ScrollUp if view.cursor == 0 => (None, false),
+                MouseEventKind::ScrollUp => (view.press(KeyCode::Up.into()), false),
+                MouseEventKind::ScrollDown => (view.press(KeyCode::Down.into()), false),
                 MouseEventKind::Down(MouseButton::Left) => {
-                    stage::under(&hits, (mouse.column, mouse.row)).and_then(|hit| view.click(hit))
+                    if let Some(hit) = stage::under(&hits, (mouse.column, mouse.row)) {
+                        if matches!(hit, Hit::Row(_) | Hit::Gpu(_) | Hit::Order(_) | Hit::Key(_)) {
+                            let before = (view.picked.clone(), view.gpu.clone());
+                            let end = view.click(hit);
+                            (end, (&view.picked, &view.gpu) != (&before.0, &before.1))
+                        } else {
+                            (view.click(hit), false)
+                        }
+                    } else {
+                        (None, false)
+                    }
                 }
                 MouseEventKind::Moved => {
                     view.over.moved(mouse.column, mouse.row);
-                    None
+                    (None, false)
                 }
-                _ => None,
+                _ => (None, false),
             },
-            _ => None,
+            _ => (None, false),
         };
         if std::mem::take(&mut view.copies) {
             copy()?;
         }
-        if (&view.picked, &view.gpu) != (&before.0, &before.1) {
+        if changed {
             keep(Keep::Colab(&view.picked, &view.gpu));
         }
         if let Some(end) = end {

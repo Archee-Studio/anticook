@@ -15,39 +15,120 @@ pub const CRIMSON: Color = Color::Rgb(0xec, 0x2f, 0x50);
 pub const STEEL: Color = Color::Rgb(0x74, 0xad, 0xe8);
 pub const AMBER: Color = Color::Rgb(0xde, 0xc1, 0x84);
 
-pub fn own(buf: &mut Buffer, ground: Option<Rgb>, ink: Option<Rgb>) {
-    let mix = |part: f64, plain: Color| {
-        let (Some(ground), Some(ink)) = (ground, ink) else { return plain };
+#[inline(always)]
+fn map_fg(fg: Color, faint: Color, ash: Color, stone: Color, steel: Color, ground_ink: Color) -> Color {
+    match fg {
+        BONE | LIGHT => Color::Reset,
+        STONE => stone,
+        ASH => ash,
+        FAINT => faint,
+        STEEL => steel,
+        AMBER => Color::Yellow,
+        CRIMSON => Color::Red,
+        GROUND => ground_ink,
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    faint: Color,
+    ash: Color,
+    stone: Color,
+    steel: Color,
+    ground_ink: Color,
+    raised_bg: Color,
+    bone_bg: Color,
+}
+
+#[inline(always)]
+fn own_apply(buf: &mut Buffer, pal: Palette) {
+    let mut prev_fg = BONE;
+    let mut prev_fg_out = Color::Reset;
+    for cell in &mut buf.content {
+        let bg = cell.bg;
+        if bg == GROUND {
+            cell.bg = Color::Reset;
+        } else {
+            match bg {
+                Color::Reset => {}
+                RAISED => cell.bg = pal.raised_bg,
+                BONE => {
+                    cell.fg = pal.ground_ink;
+                    cell.bg = pal.bone_bg;
+                    continue;
+                }
+                CRIMSON => {
+                    cell.fg = pal.ground_ink;
+                    cell.bg = Color::Red;
+                    continue;
+                }
+                AMBER => {
+                    cell.fg = pal.ground_ink;
+                    cell.bg = Color::Yellow;
+                    continue;
+                }
+                STEEL => {
+                    cell.fg = pal.ground_ink;
+                    cell.bg = pal.steel;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let fg = cell.fg;
+        if fg == prev_fg {
+            cell.fg = prev_fg_out;
+        } else {
+            prev_fg = fg;
+            prev_fg_out = map_fg(fg, pal.faint, pal.ash, pal.stone, pal.steel, pal.ground_ink);
+            cell.fg = prev_fg_out;
+        }
+    }
+}
+
+fn own_known(buf: &mut Buffer, ground: Rgb, ink: Rgb) {
+    let mix = |part: f64| {
         let [red, green, blue] =
             [0, 1, 2].map(|at| (f64::from(ground[at]) * (1.0 - part) + f64::from(ink[at]) * part).round() as u8);
         Color::Rgb(red, green, blue)
     };
-    let steel = if ground.is_some_and(bright) { Color::Blue } else { Color::LightBlue };
-    let inks = [
-        (FAINT, mix(0.3, Color::DarkGray)),
-        (ASH, mix(0.55, Color::DarkGray)),
-        (STONE, mix(0.75, Color::Reset)),
-        (BONE, Color::Reset),
-        (LIGHT, Color::Reset),
-        (CRIMSON, Color::Red),
-        (STEEL, steel),
-        (AMBER, Color::Yellow),
-        (GROUND, mix(0.0, Color::Black)),
-    ];
-    let backs = [
-        (GROUND, Color::Reset),
-        (RAISED, mix(0.1, Color::Reset)),
-        (BONE, mix(0.85, Color::Gray)),
-        (CRIMSON, Color::Red),
-        (AMBER, Color::Yellow),
-        (STEEL, steel),
-    ];
-    let find = |all: &[(Color, Color)], color: Color| {
-        all.iter().find(|(known, _)| *known == color).map_or(color, |(_, own)| *own)
-    };
-    for cell in &mut buf.content {
-        let ink = if [CRIMSON, AMBER, STEEL, BONE].contains(&cell.bg) { GROUND } else { cell.fg };
-        (cell.fg, cell.bg) = (find(&inks, ink), find(&backs, cell.bg));
+    let steel = if bright(ground) { Color::Blue } else { Color::LightBlue };
+    own_apply(
+        buf,
+        Palette {
+            faint: mix(0.3),
+            ash: mix(0.55),
+            stone: mix(0.75),
+            steel,
+            ground_ink: mix(0.0),
+            raised_bg: mix(0.1),
+            bone_bg: mix(0.85),
+        },
+    );
+}
+
+fn own_plain(buf: &mut Buffer, is_bright: bool) {
+    let steel = if is_bright { Color::Blue } else { Color::LightBlue };
+    own_apply(
+        buf,
+        Palette {
+            faint: Color::DarkGray,
+            ash: Color::DarkGray,
+            stone: Color::Reset,
+            steel,
+            ground_ink: Color::Black,
+            raised_bg: Color::Reset,
+            bone_bg: Color::Gray,
+        },
+    );
+}
+
+pub fn own(buf: &mut Buffer, ground: Option<Rgb>, ink: Option<Rgb>) {
+    if let (Some(ground), Some(ink)) = (ground, ink) {
+        own_known(buf, ground, ink);
+    } else {
+        own_plain(buf, ground.is_some_and(bright));
     }
 }
 
@@ -62,16 +143,41 @@ pub fn full() -> bool {
 }
 
 pub fn thin(buf: &mut Buffer) {
+    let mut prev_bg = GROUND;
+    let mut prev_bg_out = indexed_rgb(0x28, 0x2c, 0x33);
+    let mut prev_fg = BONE;
+    let mut prev_fg_out = indexed_rgb(0xdc, 0xe0, 0xe5);
     for cell in &mut buf.content {
-        (cell.fg, cell.bg) = (indexed(cell.fg), indexed(cell.bg));
+        let bg = cell.bg;
+        if bg == prev_bg {
+            cell.bg = prev_bg_out;
+        } else if let Color::Rgb(r, g, b) = bg {
+            prev_bg = bg;
+            prev_bg_out = indexed_rgb(r, g, b);
+            cell.bg = prev_bg_out;
+        }
+        let fg = cell.fg;
+        if fg == prev_fg {
+            cell.fg = prev_fg_out;
+        } else if let Color::Rgb(r, g, b) = fg {
+            prev_fg = fg;
+            prev_fg_out = indexed_rgb(r, g, b);
+            cell.fg = prev_fg_out;
+        }
     }
 }
 
+#[cfg(test)]
 fn indexed(color: Color) -> Color {
     let Color::Rgb(r, g, b) = color else { return color };
+    indexed_rgb(r, g, b)
+}
+
+#[inline]
+fn indexed_rgb(r: u8, g: u8, b: u8) -> Color {
     let (high, low) = (r.max(g).max(b), r.min(g).min(b));
     if high - low < 16 {
-        return Color::Indexed((232 + (u16::from(high).saturating_sub(8) / 10).min(23)) as u8);
+        return Color::Indexed(232 + (high.saturating_sub(8) / 10).min(23));
     }
     let level = |part: u8| {
         if part < 48 {

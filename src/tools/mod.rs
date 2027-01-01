@@ -1,7 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    env, fmt, fs,
-    path::{Path, PathBuf},
+    env,
+    ffi::OsString,
+    fmt, fs,
+    path::{self, Path, PathBuf},
     process::Command,
 };
 
@@ -13,10 +15,10 @@ use crate::{
     shell::{Said, Shell, find},
 };
 
-pub(crate) mod agy;
+pub mod agy;
 pub mod app;
-pub(crate) mod claude;
-pub(crate) mod codex;
+pub mod claude;
+pub mod codex;
 pub mod colab;
 pub mod manual;
 
@@ -141,13 +143,349 @@ impl Home {
     }
 }
 
+fn tool_slot(tool: Tool) -> usize {
+    match tool {
+        Tool::Claude => 0,
+        Tool::Codex => 1,
+        Tool::Agy => 2,
+        Tool::Colab => 3,
+    }
+}
+
+pub(crate) struct DotEntry {
+    pub(crate) tool: Tool,
+    pub(crate) name: OsString,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) fn scan_home_dots(base: &Path) -> Vec<DotEntry> {
+    let mut entries = Vec::new();
+    let base_len = base.as_os_str().len();
+    for entry in fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.first() != Some(&b'.') {
+            continue;
+        }
+        let Some(tool) = Tool::ALL.into_iter().find(|tool| bytes.starts_with(tool.folder().as_bytes())) else {
+            continue;
+        };
+        let mut path = PathBuf::with_capacity(base_len + bytes.len() + 1);
+        path.push(base);
+        path.push(&name);
+        entries.push(DotEntry { tool, name, path });
+    }
+    entries
+}
+
+#[cfg(unix)]
+pub(crate) fn push_stack(buf: &mut [u8; 512], dir_len: usize, part: &[u8]) -> Option<usize> {
+    if part.is_empty() {
+        return Some(dir_len);
+    }
+    if part.first() == Some(&b'/') && dir_len > 0 {
+        return None;
+    }
+    let mut len = dir_len;
+    if len > 0 && buf[len - 1] != b'/' {
+        if len >= buf.len() {
+            return None;
+        }
+        buf[len] = b'/';
+        len += 1;
+    }
+    let end = len.checked_add(part.len())?;
+    if end > buf.len() {
+        return None;
+    }
+    buf[len..end].copy_from_slice(part);
+    Some(end)
+}
+
+#[cfg(unix)]
+fn has_sign_in_buf(tool: Tool, buf: &mut [u8; 512], dir_len: usize) -> bool {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for sign in tool.manual().signs {
+        if let Some(len) = push_stack(buf, dir_len, sign.as_bytes()) {
+            if Path::new(OsStr::from_bytes(&buf[..len])).exists() {
+                return true;
+            }
+        } else if Path::new(OsStr::from_bytes(&buf[..dir_len])).join(sign).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn has_sign_in(tool: Tool, path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; 512];
+    if let Some(dir_len) = push_stack(&mut buf, 0, path.as_os_str().as_bytes()) {
+        return has_sign_in_buf(tool, &mut buf, dir_len);
+    }
+    let mut probe = path.to_path_buf();
+    for sign in tool.manual().signs {
+        probe.push(sign);
+        let found = probe.exists();
+        probe.pop();
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_sign_in(tool: Tool, path: &Path) -> bool {
+    let mut probe = path.to_path_buf();
+    for sign in tool.manual().signs {
+        probe.push(sign);
+        let found = probe.exists();
+        probe.pop();
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn runs_on_path(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    candidate.metadata().is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+        && (candidate.is_absolute() || path::absolute(candidate).is_ok())
+}
+
+#[cfg(not(unix))]
+fn runs_on_path(candidate: &Path) -> bool {
+    candidate.is_file() && (candidate.is_absolute() || path::absolute(candidate).is_ok())
+}
+
+#[cfg(unix)]
+fn installed_tools() -> [bool; 4] {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let mut found = [false; 4];
+    let Some(paths) = env::var_os("PATH") else { return found };
+    let mut remaining = found.len();
+    let mut buf = [0u8; 512];
+    let mut overflow = PathBuf::new();
+    let mut seen_small = [&[][..]; 32];
+    let mut seen_len = 0usize;
+    let mut seen_big: Option<HashSet<&[u8]>> = None;
+    for seg in paths.as_bytes().split(|&byte| byte == b':') {
+        let is_new = if let Some(big) = seen_big.as_mut() {
+            big.insert(seg)
+        } else if seen_small[..seen_len].contains(&seg) {
+            false
+        } else if seen_len < seen_small.len() {
+            seen_small[seen_len] = seg;
+            seen_len += 1;
+            true
+        } else {
+            let mut big = HashSet::with_capacity(64);
+            big.extend(seen_small.iter().copied());
+            let inserted = big.insert(seg);
+            seen_big = Some(big);
+            inserted
+        };
+        if !is_new {
+            continue;
+        }
+        if let Some(dir_len) = push_stack(&mut buf, 0, seg)
+            && dir_len + 6 <= buf.len()
+        {
+            for (slot, tool) in Tool::ALL.iter().enumerate() {
+                if found[slot] {
+                    continue;
+                }
+                let name = tool.name().as_bytes();
+                let Some(len) = push_stack(&mut buf, dir_len, name) else { continue };
+                if runs_on_path(Path::new(OsStr::from_bytes(&buf[..len]))) {
+                    found[slot] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return found;
+                    }
+                }
+            }
+        } else {
+            overflow.clear();
+            if !seg.is_empty() {
+                overflow.push(OsStr::from_bytes(seg));
+            }
+            for (slot, tool) in Tool::ALL.iter().enumerate() {
+                if found[slot] {
+                    continue;
+                }
+                overflow.push(tool.name());
+                if runs_on_path(&overflow) {
+                    found[slot] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return found;
+                    }
+                }
+                overflow.pop();
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(unix))]
+fn installed_tools() -> [bool; 4] {
+    let Some(paths) = env::var_os("PATH") else { return [false; 4] };
+    let dirs: Vec<PathBuf> = env::split_paths(&paths).collect();
+    installed_in(&dirs)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn installed_in(paths: &[PathBuf]) -> [bool; 4] {
+    let mut found = [false; 4];
+    let mut remaining = found.len();
+    let mut candidate = PathBuf::new();
+    #[cfg(windows)]
+    let mut name = OsString::new();
+    for folder in paths {
+        candidate.clear();
+        candidate.push(folder);
+        for (slot, tool) in Tool::ALL.iter().enumerate() {
+            if found[slot] {
+                continue;
+            }
+            #[cfg(windows)]
+            let hit = ["exe", "cmd", "bat"].iter().any(|end| {
+                name.clear();
+                name.push(tool.name());
+                name.push(".");
+                name.push(end);
+                candidate.push(&name);
+                let ok = runs_on_path(&candidate);
+                candidate.pop();
+                ok
+            });
+            #[cfg(not(windows))]
+            let hit = {
+                candidate.push(tool.name());
+                let ok = runs_on_path(&candidate);
+                candidate.pop();
+                ok
+            };
+            if hit {
+                found[slot] = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn homes_from(installed: [bool; 4], dots: &[DotEntry], names: &BTreeMap<String, String>) -> Vec<Home> {
+    let installed_count = installed.iter().filter(|&&on| on).count();
+    if installed_count == 0 {
+        return Vec::new();
+    }
+    let mut by_tool: [Vec<(String, PathBuf)>; 4] = Default::default();
+    for entry in dots {
+        let slot = tool_slot(entry.tool);
+        if !installed[slot] {
+            continue;
+        }
+        let prefix = entry.tool.folder();
+        let Some(rest) = entry.name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
+            continue;
+        };
+        if has_sign_in(entry.tool, &entry.path) {
+            by_tool[slot].push((rest.to_owned(), entry.path.clone()));
+        }
+    }
+    let cap = installed_count + by_tool.iter().map(Vec::len).sum::<usize>();
+    let mut homes = Vec::with_capacity(cap);
+    for (slot, found) in by_tool.into_iter().enumerate() {
+        if !installed[slot] {
+            continue;
+        }
+        let tool = Tool::ALL[slot];
+        homes.push(Home { tool, name: "main".into(), path: None, known: None });
+        let more = prune(tool, found);
+        homes.extend(more.into_iter().map(|(name, path)| Home { tool, name, path: Some(path), known: None }));
+    }
+    label(&mut homes, names);
+    homes
+}
+
 pub fn homes(names: &BTreeMap<String, String>) -> Vec<Home> {
     let Some(base) = env::home_dir() else { return Vec::new() };
-    let mut homes = Vec::new();
-    for tool in Tool::ALL.into_iter().filter(|tool| find(tool.name()).is_some()) {
+    let installed = installed_tools();
+    let installed_count = installed.iter().filter(|&&on| on).count();
+    if installed_count == 0 {
+        return Vec::new();
+    }
+    let mut by_tool: [Vec<(String, PathBuf)>; 4] = Default::default();
+    if let Ok(entries) = fs::read_dir(&base) {
+        #[cfg(unix)]
+        let (mut buf, base_len) = {
+            use std::os::unix::ffi::OsStrExt;
+            let mut buf = [0u8; 512];
+            let base_len = push_stack(&mut buf, 0, base.as_os_str().as_bytes());
+            (buf, base_len)
+        };
+        let mut probe = PathBuf::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let bytes = file_name.as_encoded_bytes();
+            if bytes.first() != Some(&b'.') {
+                continue;
+            }
+            for (slot, &tool) in Tool::ALL.iter().enumerate() {
+                if !installed[slot] {
+                    continue;
+                }
+                let prefix = tool.folder();
+                if bytes.starts_with(prefix.as_bytes()) {
+                    let Some(rest) = file_name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
+                        break;
+                    };
+                    #[cfg(unix)]
+                    {
+                        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+                        if let Some(base_len) = base_len
+                            && let Some(dir_len) = push_stack(&mut buf, base_len, bytes)
+                        {
+                            if has_sign_in_buf(tool, &mut buf, dir_len) {
+                                let path = PathBuf::from(OsStr::from_bytes(&buf[..dir_len]));
+                                by_tool[slot].push((rest.to_owned(), path));
+                            }
+                            break;
+                        }
+                    }
+                    if probe.as_os_str().is_empty() {
+                        probe = base.clone();
+                    }
+                    probe.push(&file_name);
+                    if has_sign_in(tool, &probe) {
+                        by_tool[slot].push((rest.to_owned(), probe.clone()));
+                    }
+                    probe.pop();
+                    break;
+                }
+            }
+        }
+    }
+    let cap = installed_count + by_tool.iter().map(Vec::len).sum::<usize>();
+    let mut homes = Vec::with_capacity(cap);
+    for (slot, found) in by_tool.into_iter().enumerate() {
+        if !installed[slot] {
+            continue;
+        }
+        let tool = Tool::ALL[slot];
         homes.push(Home { tool, name: "main".into(), path: None, known: None });
-        let more = folders(&base, tool).into_iter();
-        homes.extend(more.map(|(name, path)| Home { tool, name, path: Some(path), known: None }));
+        let more = prune(tool, found);
+        homes.extend(more.into_iter().map(|(name, path)| Home { tool, name, path: Some(path), known: None }));
     }
     label(&mut homes, names);
     homes
@@ -155,55 +493,244 @@ pub fn homes(names: &BTreeMap<String, String>) -> Vec<Home> {
 
 fn label(homes: &mut [Home], names: &BTreeMap<String, String>) {
     apart(homes);
+    if names.is_empty() {
+        return;
+    }
+    let mut key = String::new();
+    let mut changed = false;
     for home in homes.iter_mut() {
-        if let Some(name) = names.get(&home.title()) {
+        key.clear();
+        key.push_str(home.tool.name());
+        key.push(' ');
+        key.push_str(&home.name);
+        if let Some(name) = names.get(key.as_str())
+            && home.name != *name
+        {
             home.name.clone_from(name);
+            changed = true;
         }
     }
-    apart(homes);
+    if changed {
+        apart(homes);
+    }
 }
 
 fn apart(homes: &mut [Home]) {
-    let all: Vec<String> = homes.iter().map(Home::title).collect();
-    let mut taken = HashSet::new();
-    for home in homes {
-        if !taken.insert(home.title()) {
-            while all.contains(&home.title()) || !taken.insert(home.title()) {
+    if homes.len() <= 1 {
+        return;
+    }
+    let has_dup = if homes.len() <= 16 {
+        (0..homes.len()).any(|i| {
+            let left = (homes[i].tool, homes[i].name.as_str());
+            homes[i + 1..].iter().any(|right| left == (right.tool, right.name.as_str()))
+        })
+    } else {
+        let mut seen = HashSet::with_capacity(homes.len());
+        homes.iter().any(|home| !seen.insert((home.tool.name(), home.name.as_str())))
+    };
+    if !has_dup {
+        return;
+    }
+    let all: HashSet<String> = homes
+        .iter()
+        .map(|home| {
+            let tool = home.tool.name();
+            let mut title = String::with_capacity(tool.len() + 1 + home.name.len());
+            title.push_str(tool);
+            title.push(' ');
+            title.push_str(&home.name);
+            title
+        })
+        .collect();
+    let mut taken = HashSet::with_capacity(homes.len());
+    let mut title = String::new();
+    for home in homes.iter_mut() {
+        title.clear();
+        title.push_str(home.tool.name());
+        title.push(' ');
+        title.push_str(&home.name);
+        if taken.contains(title.as_str()) {
+            loop {
+                title.push_str("-2");
                 home.name.push_str("-2");
+                if !all.contains(title.as_str()) && !taken.contains(title.as_str()) {
+                    break;
+                }
             }
         }
+        taken.insert(title.clone());
     }
 }
 
+#[cfg(unix)]
+pub fn there(title: &str, base: &Path) -> bool {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let Some((tool, name)) = title.split_once(' ') else { return false };
+    let Some(tool) = Tool::ALL.into_iter().find(|known| known.name() == tool) else { return false };
+    if name == "main" {
+        return true;
+    }
+    let prefix = tool.folder();
+    let mut buf = [0u8; 512];
+    if let Some(dir_len) = push_stack(&mut buf, 0, base.as_os_str().as_bytes())
+        && let Some(prefix_len) = push_stack(&mut buf, dir_len, prefix.as_bytes())
+    {
+        let check = |buf: &mut [u8; 512], name: &str| {
+            let end = prefix_len.checked_add(name.len())?;
+            if name.as_bytes().first() == Some(&b'/') || end > buf.len() {
+                return None;
+            }
+            buf[prefix_len..end].copy_from_slice(name.as_bytes());
+            Some(Path::new(OsStr::from_bytes(&buf[..end])).exists())
+        };
+        if let Some(hit) = check(&mut buf, name) {
+            if hit {
+                return true;
+            }
+            if name.trim_end_matches("-2") == "main"
+                && let Some(hit) = check(&mut buf, "main")
+            {
+                return hit;
+            }
+            return false;
+        }
+    }
+    let mut probe = PathBuf::with_capacity(base.as_os_str().len() + prefix.len() + name.len() + 2);
+    let mut text = String::with_capacity(prefix.len() + name.len());
+    let is = |name: &str, probe: &mut PathBuf, text: &mut String| {
+        text.clear();
+        text.push_str(prefix);
+        text.push_str(name);
+        probe.clear();
+        probe.push(base);
+        probe.push(text.as_str());
+        probe.exists()
+    };
+    is(name, &mut probe, &mut text) || (name.trim_end_matches("-2") == "main" && is("main", &mut probe, &mut text))
+}
+
+#[cfg(not(unix))]
 pub fn there(title: &str, base: &Path) -> bool {
     let Some((tool, name)) = title.split_once(' ') else { return false };
     let Some(tool) = Tool::ALL.into_iter().find(|known| known.name() == tool) else { return false };
-    let is = |name: &str| base.join(format!("{}{name}", tool.folder())).exists();
-    name == "main" || is(name) || (name.trim_end_matches("-2") == "main" && is("main"))
+    if name == "main" {
+        return true;
+    }
+    let prefix = tool.folder();
+    let mut probe = PathBuf::with_capacity(base.as_os_str().len() + prefix.len() + name.len() + 2);
+    let mut buf = String::with_capacity(prefix.len() + name.len());
+    let is = |name: &str, probe: &mut PathBuf, buf: &mut String| {
+        buf.clear();
+        buf.push_str(prefix);
+        buf.push_str(name);
+        probe.clear();
+        probe.push(base);
+        probe.push(buf.as_str());
+        probe.exists()
+    };
+    is(name, &mut probe, &mut buf) || (name.trim_end_matches("-2") == "main" && is("main", &mut probe, &mut buf))
 }
 
 fn used(tool: Tool, path: &Path) -> bool {
-    tool.manual().used.iter().any(|sign| path.join(sign).exists()) || (tool == Tool::Claude && claude::used(path))
+    let signs = tool.manual().used;
+    if !signs.is_empty() {
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+            let mut buf = [0u8; 512];
+            if let Some(dir_len) = push_stack(&mut buf, 0, path.as_os_str().as_bytes()) {
+                for sign in signs {
+                    let hit = match push_stack(&mut buf, dir_len, sign.as_bytes()) {
+                        Some(end) => Path::new(OsStr::from_bytes(&buf[..end])).exists(),
+                        None => path.join(sign).exists(),
+                    };
+                    if hit {
+                        return true;
+                    }
+                }
+                return tool == Tool::Claude && claude::used(path);
+            }
+        }
+        let mut probe = PathBuf::with_capacity(path.as_os_str().len() + 32);
+        probe.push(path);
+        for sign in signs {
+            probe.push(sign);
+            let hit = probe.exists();
+            probe.clear();
+            probe.push(path);
+            if hit {
+                return true;
+            }
+        }
+    }
+    tool == Tool::Claude && claude::used(path)
 }
 
-fn folders(base: &Path, tool: Tool) -> Vec<(String, PathBuf)> {
-    let inside = |folder: &Path| fs::read_dir(folder).into_iter().flatten().flatten().map(|file| file.path());
-    let mut found: Vec<(String, PathBuf)> = inside(base)
-        .filter_map(|path| Some((path.file_name()?.to_str()?.strip_prefix(tool.folder())?.to_owned(), path)))
-        .filter(|(_, path)| tool.is_account(path))
-        .collect();
-    let shared: HashSet<PathBuf> = found
-        .iter()
-        .flat_map(|(_, path)| inside(path))
-        .filter_map(|file| {
-            let target = file.parent()?.join(fs::read_link(&file).ok()?);
-            fs::canonicalize(target.parent()?).ok()
-        })
-        .collect();
-    let shared = |path: &Path| fs::canonicalize(path).is_ok_and(|path| shared.contains(&path));
-    found.retain(|(_, path)| used(tool, path) || !shared(path));
+fn prune(tool: Tool, mut found: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    if found.is_empty() {
+        return found;
+    }
+    let mut targets = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    let mut entry_path = PathBuf::new();
+    let mut dir_buf = PathBuf::new();
+    for (_, path) in &found {
+        let Ok(entries) = fs::read_dir(path) else { continue };
+        entry_path.clear();
+        entry_path.push(path);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                continue;
+            }
+            entry_path.push(entry.file_name());
+            let link = fs::read_link(&entry_path);
+            entry_path.pop();
+            if let Ok(link) = link {
+                let dir = if link.is_absolute() {
+                    link.parent()
+                } else {
+                    dir_buf.clear();
+                    dir_buf.push(&entry_path);
+                    dir_buf.push(&link);
+                    dir_buf.parent()
+                };
+                if let Some(dir) = dir
+                    && !seen_dirs.contains(dir)
+                {
+                    seen_dirs.insert(dir.to_path_buf());
+                    if let Ok(real) = fs::canonicalize(dir) {
+                        targets.insert(real);
+                    }
+                }
+            }
+        }
+    }
+    if !targets.is_empty() {
+        found.retain(|(_, path)| {
+            (!targets.contains(path) && !fs::canonicalize(path).is_ok_and(|real| targets.contains(&real)))
+                || used(tool, path)
+        });
+    }
     found.sort();
     found
+}
+
+#[cfg(test)]
+fn folders(base: &Path, tool: Tool) -> Vec<(String, PathBuf)> {
+    let prefix = tool.folder();
+    let mut found = Vec::new();
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(rest) = file_name.to_str().and_then(|name| name.strip_prefix(prefix)) {
+                let path = entry.path();
+                if tool.is_account(&path) {
+                    found.push((rest.to_owned(), path));
+                }
+            }
+        }
+    }
+    prune(tool, found)
 }
 
 fn window(minutes: i64, used: f64, resets_at: Option<Timestamp>, now: Timestamp) -> Result<Option<Window>, Trouble> {
@@ -229,8 +756,18 @@ fn sound(quota: Quota) -> Result<Quota, Trouble> {
 fn blame(said: &Said, trouble: Trouble) -> Trouble {
     match said.err.lines().find(|line| !line.trim().is_empty()) {
         Some(line) if said.out.trim().is_empty() => {
-            let safe = |word: &str| if word.contains('@') { masked(word, '*') } else { word.to_owned() };
-            Trouble(line.split_whitespace().map(safe).collect::<Vec<_>>().join(" "))
+            let mut out = String::with_capacity(line.len());
+            for (at, word) in line.split_whitespace().enumerate() {
+                if at > 0 {
+                    out.push(' ');
+                }
+                if word.contains('@') {
+                    out.push_str(&masked(word, '*'));
+                } else {
+                    out.push_str(word);
+                }
+            }
+            Trouble(out)
         }
         _ => trouble,
     }

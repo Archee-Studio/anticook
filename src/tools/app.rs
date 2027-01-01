@@ -1,21 +1,35 @@
 use std::{
     env,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use super::{Home, Trouble};
 use crate::{quota::Tool, shell::find};
 
-fn places(tool: Tool) -> Vec<PathBuf> {
+fn find_place(tool: Tool) -> Option<PathBuf> {
     let app = &tool.manual().app;
     if cfg!(target_os = "macos") {
-        let home = env::home_dir().unwrap_or_default();
-        let roots = [PathBuf::from("/Applications"), home.join("Applications")];
-        return app.mac.iter().flat_map(|name| roots.clone().map(|root| root.join(name))).collect();
+        let system = Path::new("/Applications");
+        let mut home_apps = None;
+        for name in app.mac {
+            let path = system.join(name);
+            if path.exists() {
+                return Some(path);
+            }
+            let user = home_apps.get_or_insert_with(|| env::home_dir().unwrap_or_default().join("Applications"));
+            let path = user.join(name);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+        return None;
     }
-    let data = env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-    if cfg!(windows) { app.windows.iter().map(|path| data.join(path)).collect() } else { Vec::new() }
+    if cfg!(windows) {
+        let data = env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+        return app.windows.iter().map(|path| data.join(path)).find(|path| path.exists());
+    }
+    None
 }
 
 fn program(tool: Tool) -> Option<PathBuf> {
@@ -37,12 +51,12 @@ pub fn browse(link: &str) -> Result<(), Trouble> {
 }
 
 pub fn there(tool: Tool) -> bool {
-    places(tool).iter().any(|path| path.exists()) || program(tool).is_some()
+    find_place(tool).is_some() || program(tool).is_some()
 }
 
 pub fn start(home: &Home, rest: &[String]) -> Result<Command, Trouble> {
     if home.tool == Tool::Agy && home.path.is_none() {
-        let place = program(home.tool).or_else(|| places(home.tool).into_iter().find(|path| path.exists()));
+        let place = program(home.tool).or_else(|| find_place(home.tool));
         let place = place.ok_or_else(|| Trouble(format!("the {} app is not installed", home.tool.title())))?;
         let mut command = Command::new(&place);
         if place.extension().is_some_and(|end| end == "app") {
