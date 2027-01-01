@@ -1,14 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     process::{Command, ExitCode},
-    time::Duration,
 };
 
 use anticook::{
+    burn::rank,
     daily, doctor,
     login::{add, allowed, sign_in},
     quota::{Account, Status, Tool},
-    reader::{Ask, Reader},
+    reader::{Ask, Found, Reader},
     report::report,
     runs::Start,
     screen::{End, Keep, View, font::Font, run},
@@ -116,21 +116,25 @@ fn name(store: &Store, tool: &str, old: &str, new: &str) -> Result<(), String> {
         Tool::ALL.into_iter().find(|known| known.name() == tool).ok_or("the tools are claude, codex, agy and colab")?;
     allowed(new).map_err(told)?;
     let mut picks = store.picks();
-    let key = |name: &str| format!("{} {name}", tool.name());
-    let named = |name: &str| homes(&picks.names).into_iter().find(|home| home.title() == key(name));
-    if named(new).is_some() {
-        return Err(format!("{} is taken", key(new)));
+    let old_key = format!("{} {old}", tool.name());
+    let new_key = format!("{} {new}", tool.name());
+    let current = homes(&picks.names);
+    if current.iter().any(|home| home.tool == tool && home.name == new) {
+        return Err(format!("{new_key} is taken"));
     }
-    let home = named(old).ok_or_else(|| format!("{} is not there", key(old)))?;
+    let home = current
+        .into_iter()
+        .find(|home| home.tool == tool && home.name == old)
+        .ok_or_else(|| format!("{old_key} is not there"))?;
     let own = homes(&BTreeMap::new()).into_iter().find(|own| own.tool == tool && own.path == home.path);
-    let first = own.map_or_else(|| key(old), |own| own.title());
-    if first == key(new) {
-        picks.names.remove(&first)
+    let first = own.map_or_else(|| old_key.clone(), |own| own.title());
+    if first == new_key {
+        picks.names.remove(&first);
     } else {
-        picks.names.insert(first, new.into())
-    };
-    if picks.hidden.remove(&key(old)) {
-        picks.hidden.insert(key(new));
+        picks.names.insert(first, new.into());
+    }
+    if picks.hidden.remove(&old_key) {
+        picks.hidden.insert(new_key);
     }
     if let Some((_, last)) = picks.last.as_mut().filter(|(known, name)| *known == tool && name == old) {
         *last = new.into();
@@ -155,16 +159,39 @@ fn forget(status: &mut Status, tool: Tool, name: &str) {
 
 fn status(store: &Store) -> Result<ExitCode, String> {
     let picks = store.picks();
-    let (mut reader, status) = Reader::start(store.status(), &picks, None, Ask::Old);
-    let mut view = View::new(status, picks.mode);
+    let (mut reader, mut status) = Reader::start(store.status(), &picks, None, Ask::Old);
+    let mut updated = false;
     while reader.left() > 0 {
-        std::thread::sleep(Duration::from_millis(20));
-        view.update(reader.take());
+        updated = true;
+        for found in reader.wait() {
+            match found {
+                Found::News(news) if news.offline => {
+                    (status.news.offline, status.news.odds) = (true, Vec::new());
+                }
+                Found::News(news) => status.news = news,
+                Found::Runs(runs) => status.runs = runs,
+                Found::Account(new) => {
+                    let Some(old) = status.accounts.iter_mut().find(|old| old.same(&new)) else { continue };
+                    let (last, hidden) = (old.last, old.hidden);
+                    let kept = !old.quota.pools.is_empty() || (old.units.is_some() && new.units.is_none());
+                    if new.trouble.is_some() && kept {
+                        (old.reading, old.trouble) = (false, new.trouble);
+                    } else {
+                        *old = *new;
+                    }
+                    (old.last, old.hidden) = (last, hidden);
+                }
+            }
+        }
     }
-    if let Err(err) = store.keep_status(&view.status) {
+    if updated {
+        status.at = Timestamp::now();
+    }
+    let all = rank(&status);
+    if let Err(err) = store.keep_status(&status) {
         eprintln!("cook: could not remember what it read: {err}");
     }
-    println!("{}", report(&view.all, (&picks.colab, &picks.gpu), view.status.at));
+    println!("{}", report(&all, (&picks.colab, &picks.gpu), status.at));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -292,19 +319,39 @@ fn kept(end: std::io::Result<()>) {
 }
 
 fn hide(kept: &mut BTreeSet<String>, before: &BTreeSet<String>, seen: &[Account]) {
-    let gone = |title: &&String| {
-        seen.iter().any(|account| title.starts_with(&format!("{} ", account.tool.name())))
-            && !seen.iter().any(|account| account.title() == **title)
-    };
-    for title in before.iter().filter(gone) {
-        kept.remove(title);
+    if before.is_empty() {
+        for account in seen.iter().filter(|account| account.hidden) {
+            kept.insert(account.title());
+        }
+        return;
     }
-    for account in seen.iter().filter(|account| account.hidden != before.contains(&account.title())) {
-        if account.hidden {
-            kept.insert(account.title())
-        } else {
-            kept.remove(&account.title())
-        };
+    let mut tools = [false; Tool::ALL.len()];
+    let mut present = HashSet::with_capacity(seen.len());
+    for account in seen {
+        if let Some(at) = Tool::ALL.iter().position(|known| *known == account.tool) {
+            tools[at] = true;
+        }
+        present.insert((account.tool.name(), account.name.as_str()));
+    }
+    for title in before {
+        if let Some((tool, name)) = title.split_once(' ')
+            && let Some(at) = Tool::ALL.iter().position(|known| known.name() == tool)
+            && tools[at]
+            && !present.contains(&(tool, name))
+        {
+            kept.remove(title);
+        }
+    }
+    let before_pairs: HashSet<(&str, &str)> = before.iter().filter_map(|title| title.split_once(' ')).collect();
+    for account in seen {
+        if account.hidden != before_pairs.contains(&(account.tool.name(), account.name.as_str())) {
+            let title = account.title();
+            if account.hidden {
+                kept.insert(title);
+            } else {
+                kept.remove(&title);
+            }
+        }
     }
 }
 

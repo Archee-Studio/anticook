@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, TryRecvError},
@@ -29,6 +29,86 @@ pub enum Found {
 #[derive(Debug, Clone, Default)]
 struct Queue(Arc<Mutex<VecDeque<Home>>>);
 
+#[inline]
+fn home_hash(tool: Tool, name: &str) -> usize {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let bytes = name.as_bytes();
+    let mut h = u64::from(tool as u8).wrapping_add((bytes.len() as u64) << 8);
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let w = u32::from_le_bytes(*chunk);
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    ((h ^ (h >> 32)) as usize) & 127
+}
+
+fn sort_near_small(homes: &mut [Home], rows: &[Dish], cursor: usize) {
+    let mut table = [u8::MAX; 128];
+    for (at, dish) in rows.iter().enumerate() {
+        let mut slot = home_hash(dish.account.tool, &dish.account.name);
+        loop {
+            let entry = table[slot];
+            if entry == u8::MAX {
+                table[slot] = at as u8;
+                break;
+            }
+            let existing = &rows[usize::from(entry)].account;
+            if existing.tool == dish.account.tool && existing.name == dish.account.name {
+                break;
+            }
+            slot = (slot + 1) & 127;
+        }
+    }
+    let n = homes.len();
+    let mut ranks = [usize::MAX; 64];
+    let mut order = [0u8; 64];
+    let mut sorted = true;
+    for (i, home) in homes.iter().enumerate() {
+        let mut slot = home_hash(home.tool, &home.name);
+        let rank = loop {
+            let entry = table[slot];
+            if entry == u8::MAX {
+                break usize::MAX;
+            }
+            let idx = usize::from(entry);
+            let existing = &rows[idx].account;
+            if existing.tool == home.tool && existing.name == home.name {
+                break idx.abs_diff(cursor);
+            }
+            slot = (slot + 1) & 127;
+        };
+        ranks[i] = rank;
+        order[i] = i as u8;
+        if i > 0 && rank < ranks[i - 1] {
+            sorted = false;
+        }
+    }
+    if sorted {
+        return;
+    }
+    order[..n].sort_unstable_by_key(|&i| (ranks[usize::from(i)], i));
+    let mut placed = 0u64;
+    for start in 0..n {
+        if (placed >> start) & 1 != 0 {
+            continue;
+        }
+        placed |= 1u64 << start;
+        let mut dst = start;
+        loop {
+            let src = usize::from(order[dst]);
+            if src == start {
+                break;
+            }
+            homes.swap(dst, src);
+            placed |= 1u64 << src;
+            dst = src;
+        }
+    }
+}
+
 impl Queue {
     fn homes(&self) -> MutexGuard<'_, VecDeque<Home>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -39,10 +119,30 @@ impl Queue {
     }
 
     fn near(&self, rows: &[Dish], cursor: usize) {
-        let away = |home: &Home| {
-            rows.iter().position(|dish| home.is(&dish.account)).map_or(usize::MAX, |at| at.abs_diff(cursor))
-        };
-        self.homes().make_contiguous().sort_by_key(away);
+        if rows.is_empty() {
+            return;
+        }
+        let mut homes = self.homes();
+        let n = homes.len();
+        if n <= 1 {
+            return;
+        }
+        if n <= 64 && rows.len() <= 64 {
+            sort_near_small(homes.make_contiguous(), rows, cursor);
+            return;
+        }
+        drop(homes);
+        let mut ranks = HashMap::with_capacity(rows.len());
+        for (at, dish) in rows.iter().enumerate() {
+            ranks.entry((dish.account.tool as u8, dish.account.name.as_str())).or_insert(at.abs_diff(cursor));
+        }
+        let mut homes = self.homes();
+        if homes.len() <= 1 {
+            return;
+        }
+        homes
+            .make_contiguous()
+            .sort_by_key(|home| ranks.get(&(home.tool as u8, home.name.as_str())).copied().unwrap_or(usize::MAX));
     }
 }
 
@@ -87,44 +187,75 @@ impl Reader {
             accounts: Vec::new(),
         });
         let homes = homes(&picks.names);
-        let known = |home: &Home| {
-            let mut account = Account::blank(home.tool, home.name.clone(), home.path.clone());
-            if let Some(old) = before.accounts.iter().find(|old| old.same(&account) && old.home == account.home) {
-                account = old.clone();
+        let mut prev_accounts = before.accounts;
+        let matched: Vec<Option<usize>> = if prev_accounts.is_empty() {
+            Vec::new()
+        } else {
+            let mut by_key = HashMap::with_capacity(prev_accounts.len());
+            for (at, old) in prev_accounts.iter().enumerate() {
+                by_key.entry((old.tool as u8, old.name.as_str(), old.home.as_deref())).or_insert(at);
             }
-            account.last =
-                picks.last.as_ref().is_some_and(|(tool, name)| *tool == account.tool && *name == account.name);
-            account.hidden = picks.hidden.contains(&home.title());
-            account.reading = (ask == Ask::All || stale(&account, now)) && !account.hidden;
-            account
+            homes
+                .iter()
+                .map(|home| by_key.get(&(home.tool as u8, home.name.as_str(), home.path.as_deref())).copied())
+                .collect()
         };
-        let status = Status { at: now, accounts: homes.iter().map(known).collect(), ..before };
-        let rows = rank(&status);
+        let hidden: HashSet<(&str, &str)> = picks.hidden.iter().filter_map(|title| title.split_once(' ')).collect();
+        let accounts: Vec<Account> = homes
+            .iter()
+            .enumerate()
+            .map(|(at, home)| {
+                let mut account = match matched.get(at).copied().flatten() {
+                    Some(prev) => {
+                        std::mem::replace(&mut prev_accounts[prev], Account::blank(home.tool, String::new(), None))
+                    }
+                    None => Account::blank(home.tool, home.name.clone(), home.path.clone()),
+                };
+                account.last =
+                    picks.last.as_ref().is_some_and(|(tool, name)| *tool == account.tool && *name == account.name);
+                account.hidden = hidden.contains(&(home.tool.name(), home.name.as_str()));
+                account.reading = (ask == Ask::All || stale(&account, now)) && !account.hidden;
+                account
+            })
+            .collect();
+        let status = Status { version: before.version, at: now, news: before.news, runs: before.runs, accounts };
         let labs: Vec<Home> = homes.iter().filter(|home| home.tool == Tool::Colab).cloned().collect();
         let mut waiting: Vec<Home> = homes
             .into_iter()
-            .filter_map(|mut home| {
-                let account = status.accounts.iter().find(|account| account.reading && home.is(account))?;
+            .zip(&status.accounts)
+            .filter_map(|(mut home, account)| {
+                if !account.reading {
+                    return None;
+                }
                 home.remember(account);
                 Some(home)
             })
             .collect();
-        waiting.sort_by_key(|home| rows.iter().position(|dish| home.is(&dish.account)).unwrap_or(usize::MAX));
+        if waiting.len() > 1 {
+            let rows = rank(&status);
+            let mut order = HashMap::with_capacity(rows.len());
+            for (at, dish) in rows.iter().enumerate() {
+                order.entry((dish.account.tool as u8, dish.account.name.as_str())).or_insert(at);
+            }
+            waiting
+                .sort_by_key(|home| order.get(&(home.tool as u8, home.name.as_str())).copied().unwrap_or(usize::MAX));
+        }
         let left = waiting.len();
         let queue = Queue(Arc::new(Mutex::new(waiting.into())));
-        let mut at_work: Vec<JoinHandle<()>> = (0..left.min(HANDS))
-            .map(|_| {
-                let (send, shell, queue) = (send.clone(), shell.clone(), queue.clone());
-                thread::spawn(move || {
-                    while let Some(home) = queue.next() {
-                        let _ = send.send(Found::Account(Box::new(home.read(&shell))));
-                    }
-                })
-            })
-            .collect();
         let kept = status.accounts.iter().filter(|account| !account.reading && !account.hidden);
         let oldest = kept.map(|account| account.read_at).min().unwrap_or(now);
         let news = ask == Ask::All || status.news.read_at.is_none_or(|at| old(at, now)) || status.news.offline;
+        let runs = !labs.is_empty();
+        let mut at_work =
+            Vec::with_capacity(left.min(HANDS) + usize::from(news) + usize::from(store.is_some()) + usize::from(runs));
+        for _ in 0..left.min(HANDS) {
+            let (send, shell, queue) = (send.clone(), shell.clone(), queue.clone());
+            at_work.push(thread::spawn(move || {
+                while let Some(home) = queue.next() {
+                    let _ = send.send(Found::Account(Box::new(home.read(&shell))));
+                }
+            }));
+        }
         if news {
             let (send, shell, before) = (send.clone(), shell.clone(), status.news.clone());
             at_work.push(thread::spawn(move || {
@@ -134,7 +265,6 @@ impl Reader {
         if let Some(store) = store.cloned() {
             at_work.push(thread::spawn(move || doctor::tend(&store)));
         }
-        let runs = !labs.is_empty();
         if runs {
             at_work.push(thread::spawn(move || {
                 let _ = send.send(Found::Runs(runs::read(&labs)));
@@ -165,8 +295,7 @@ impl Reader {
         self.left
     }
 
-    pub fn take(&mut self) -> Vec<Found> {
-        let mut found = Vec::new();
+    fn drain(&mut self, found: &mut Vec<Found>) {
         loop {
             match self.found.try_recv() {
                 Ok(one) => found.push(one),
@@ -174,6 +303,27 @@ impl Reader {
                 Err(TryRecvError::Disconnected) => break self.left = 0,
             }
         }
+    }
+
+    pub fn take(&mut self) -> Vec<Found> {
+        let mut found = Vec::new();
+        self.drain(&mut found);
+        found
+    }
+
+    pub fn wait(&mut self) -> Vec<Found> {
+        if self.left == 0 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        match self.found.recv() {
+            Ok(one) => found.push(one),
+            Err(_) => {
+                self.left = 0;
+                return found;
+            }
+        }
+        self.drain(&mut found);
         found
     }
 
@@ -264,6 +414,19 @@ mod tests {
         let _ = send.send(Found::News(News::default()));
         drop(send);
         assert_eq!((reader.take().len(), reader.left()), (1, 0));
+    }
+
+    #[test]
+    fn wait_returns_queued_answers_and_stops_when_gone() {
+        let (send, found) = mpsc::channel();
+        let mut reader = at_work(Ask::Old);
+        (reader.found, reader.left) = (found, 3);
+        let _ = send.send(Found::News(News::default()));
+        let _ = send.send(Found::News(News::default()));
+        assert_eq!((reader.wait().len(), reader.left()), (2, 1));
+        drop(send);
+        assert_eq!((reader.wait().len(), reader.left()), (0, 0));
+        assert_eq!((reader.wait().len(), reader.left()), (0, 0));
     }
 
     #[cfg(unix)]
