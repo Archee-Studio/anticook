@@ -1,13 +1,53 @@
-use std::{env, thread};
+use std::{env, ffi::OsString, path::Path, process, thread};
 
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Home, Trouble, window};
+use super::manual::{App, Manual};
+use super::{Home, Trouble, blame, window};
 use crate::{
     quota::{Account, Pool, Quota, WEEK},
-    shell::Shell,
+    shell::{Said, Shell},
+};
+
+pub const FORCED: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub const INSIDE: &str = "COOK_INSIDE_AGY";
+
+pub const MANUAL: Manual = Manual {
+    name: "agy",
+    title: "antigravity",
+    main: ".gemini",
+    folder: ".gemini-",
+    place: None,
+    fresh: "",
+    signs: &["antigravity-cli"],
+    used: &["antigravity-cli/installation_id"],
+    login: &["login"],
+    auto: &["--mode", "auto"],
+    yolo: &["--dangerously-skip-permissions"],
+    logins: &[
+        "antigravity-cli/antigravity-oauth-token",
+        "antigravity-cli/antigravity-oauth-token-unified",
+        "antigravity-cli/antigravity-oauth-token-unified-session",
+    ],
+    private: &[],
+    chats: None,
+    local: &["GEMINI.md"],
+    over: &[
+        ("GEMINI_API_KEY", "Antigravity may use this key, not your plan"),
+        ("GOOGLE_API_KEY", "Antigravity may use this key, not your plan"),
+        ("GEMINI_HOME", "Antigravity looks for its folder elsewhere"),
+        (FORCED, "your main agy account can't find its login in the keychain"),
+    ],
+    app: App {
+        mac: &["Antigravity.app"],
+        windows: &["Programs/Antigravity/Antigravity.exe"],
+        program: Some("antigravity"),
+        open: &["--hub", "--hub-port", "0"],
+        takes: &[],
+    },
+    words: &["antigravity-oauth-token", "installation_id", "gemini_dir", "remaining_fraction", "session/new"],
 };
 
 #[derive(Deserialize)]
@@ -36,11 +76,12 @@ struct Bucket {
     window: String,
     remaining_fraction: f64,
     reset_time: Option<Timestamp>,
+    #[serde(default)]
+    disabled: bool,
 }
 
 fn short(name: &str) -> String {
     match name {
-        "Gemini Models" => "gemini".into(),
         "Claude and GPT models" => "others".into(),
         _ => name.to_lowercase().replace(" models", ""),
     }
@@ -50,7 +91,7 @@ pub fn parse(answer: &str, now: Timestamp) -> Result<Quota, Trouble> {
     let answer: Answer = serde_json::from_str(answer)?;
     let pools = answer.command.data.groups.into_iter().map(|group| {
         let mut windows = Vec::new();
-        for bucket in group.buckets {
+        for bucket in group.buckets.into_iter().filter(|bucket| !bucket.disabled) {
             let minutes = match bucket.window.as_str() {
                 "weekly" => WEEK,
                 "5h" => 5 * 60,
@@ -106,8 +147,32 @@ pub fn tier(answer: &str) -> Option<(String, String)> {
     Some((super::title(word), opened.session_id))
 }
 
+fn status(home: &Home, shell: &Shell) -> Option<Said> {
+    shell.ask(home.command().ok()?.args(["login", "--status"]), "", 0).ok()
+}
+
+pub fn place(command: &mut process::Command, path: Option<&Path>) {
+    if let Some(path) = path {
+        let mut folder = OsString::from("--gemini_dir=");
+        folder.push(path);
+        command.arg(folder).env(FORCED, "1");
+        if env::var_os(FORCED).is_none() {
+            command.env(INSIDE, "1");
+        }
+    } else if env::var_os(INSIDE).is_some() {
+        command.env_remove(FORCED).env_remove(INSIDE);
+    }
+}
+
 pub fn who(home: &Home, shell: &Shell) -> Option<String> {
-    email(&shell.ask(home.command().ok()?.args(["login", "--status"]), "", 1).ok()?.out)
+    email(&status(home, shell)?.out)
+}
+
+pub fn still(home: &Home, shell: &Shell, before: &str) -> Option<bool> {
+    let said = status(home, shell)?;
+    let words = format!("{} {}", said.out, said.err).to_lowercase();
+    let out = ["not signed in", "not logged in", "not authenticated"].iter().any(|word| words.contains(word));
+    email(&said.out).map(|now| now == before).or(out.then_some(false))
 }
 
 fn plan(home: &Home, shell: &Shell) -> Option<String> {
@@ -142,8 +207,5 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
         account.signed_in = false;
         return Ok(Quota::default());
     }
-    quota.map_err(|trouble| match said.err.lines().find(|line| !line.trim().is_empty()) {
-        Some(line) if said.out.trim().is_empty() => Trouble(line.trim().into()),
-        _ => trouble,
-    })
+    quota.map_err(|trouble| blame(&said, trouble))
 }

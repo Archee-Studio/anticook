@@ -8,16 +8,16 @@ use crate::runs::Run;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gpu {
     pub name: &'static str,
-    pub memory: u32,
     pub rate: f64,
 }
 
-const fn gpu(name: &'static str, memory: u32, rate: f64) -> Gpu {
-    Gpu { name, memory, rate }
-}
-
-pub const GPUS: [Gpu; 5] =
-    [gpu("T4", 16, 1.2), gpu("L4", 24, 1.9), gpu("A100", 40, 7.0), gpu("G4", 96, 12.0), gpu("H100", 80, 18.0)];
+pub const GPUS: [Gpu; 5] = [
+    Gpu { name: "T4", rate: 1.2 },
+    Gpu { name: "L4", rate: 1.9 },
+    Gpu { name: "A100", rate: 7.0 },
+    Gpu { name: "G4", rate: 12.0 },
+    Gpu { name: "H100", rate: 18.0 },
+];
 
 pub const WEEK: i64 = 7 * 24 * 60;
 
@@ -32,28 +32,6 @@ pub enum Tool {
 
 impl Tool {
     pub const ALL: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Agy, Tool::Colab];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Tool::Claude => "claude",
-            Tool::Codex => "codex",
-            Tool::Agy => "agy",
-            Tool::Colab => "colab",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        if self == Tool::Agy { "antigravity" } else { self.name() }
-    }
-
-    pub fn folder(self) -> &'static str {
-        match self {
-            Tool::Claude => ".claude-",
-            Tool::Codex => ".codex-",
-            Tool::Agy => ".gemini-",
-            Tool::Colab => ".colab-",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +74,17 @@ pub struct Banked {
 pub struct Quota {
     pub pools: Vec<Pool>,
     pub banked: Vec<Banked>,
+}
+
+impl Quota {
+    pub fn add(&mut self, name: String, window: Window) {
+        match self.pools.iter_mut().find(|pool| pool.name == name) {
+            Some(pool) => pool.windows.push(window),
+            None => {
+                self.pools.push(Pool { part_of: (name != "all").then(|| "all".into()), name, windows: vec![window] })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,13 +188,6 @@ pub struct Odds {
     pub day: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Past {
-    pub tool: Tool,
-    pub last: Timestamp,
-    pub every_days: Option<u32>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct News {
     #[serde(default)]
@@ -213,8 +195,6 @@ pub struct News {
     pub offline: bool,
     pub resets: Vec<Reset>,
     pub odds: Vec<Odds>,
-    #[serde(default)]
-    pub past: Vec<Past>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +229,11 @@ pub fn span(minutes: i64) -> String {
 }
 
 pub fn local(at: Timestamp) -> String {
-    at.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a %H:%M").to_string()
+    date(at, "%a %H:%M")
+}
+
+pub fn date(at: Timestamp, shape: &str) -> String {
+    at.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime(shape).to_string()
 }
 
 #[cfg(test)]

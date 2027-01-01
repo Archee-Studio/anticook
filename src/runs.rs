@@ -35,17 +35,20 @@ struct Event {
     reason: Option<String>,
 }
 
-const KEPT: usize = 50;
-const MONTH: SignedDuration = SignedDuration::from_hours(30 * 24);
+const KEPT: usize = 400;
+const QUARTER: SignedDuration = SignedDuration::from_hours(90 * 24);
 const START: SignedDuration = SignedDuration::from_mins(10);
 
-fn events(name: &str, lines: impl Iterator<Item = String>) -> Vec<Run> {
+fn events(name: &str, lines: impl Iterator<Item = Vec<u8>>) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
-    for event in lines.filter_map(|line| serde_json::from_str::<Event>(&line).ok()) {
+    for event in lines.filter_map(|line| serde_json::from_slice::<Event>(&line).ok()) {
         let at = event.timestamp;
         if event.event_type == "session_created" {
             let gpu = event.accelerator.filter(|kind| kind != "NONE").unwrap_or("CPU".into());
             let name = name.to_owned();
+            if let Some(last) = runs.last_mut().filter(|run| run.end.is_none()) {
+                last.end = Some(last.seen);
+            }
             runs.push(Run { account: String::new(), name, gpu, start: at, seen: at, end: None, failed: false });
             continue;
         }
@@ -71,7 +74,7 @@ fn whose(run: &Run, starts: &[Start], homes: &[Home]) -> String {
 
 pub fn read(homes: &[Home]) -> Vec<Run> {
     let Some(base) = env::home_dir() else { return Vec::new() };
-    let old = Timestamp::now() - MONTH;
+    let old = Timestamp::now() - QUARTER;
     let mut runs = Vec::new();
     for file in fs::read_dir(base.join(".config/colab-cli/history")).into_iter().flatten().flatten() {
         let path = file.path();
@@ -81,7 +84,7 @@ pub fn read(homes: &[Home]) -> Vec<Run> {
         let (Some(name), Ok(file)) = (path.file_stem().and_then(|name| name.to_str()), fs::File::open(&path)) else {
             continue;
         };
-        runs.extend(events(name, BufReader::new(file).lines().map_while(Result::ok)));
+        runs.extend(events(name, BufReader::new(file).split(b'\n').map_while(Result::ok)));
     }
     let starts = Store::here().starts();
     runs.retain(|run| run.seen >= old);
@@ -98,7 +101,7 @@ mod tests {
     use super::*;
 
     fn runs() -> Vec<Run> {
-        events("work", include_str!("../answers/colab-0.8.1-history.jsonl").lines().map(str::to_owned))
+        events("work", include_str!("../answers/colab-0.8.1-history.jsonl").lines().map(Into::into))
     }
 
     #[test]
@@ -108,6 +111,31 @@ mod tests {
         assert_eq!(said, [("L4", false, true), ("T4", true, true), ("CPU", false, true), ("A100", false, false)]);
         assert_eq!(runs[2].end, Some(runs[2].seen));
         assert!(runs[3].seen > runs[3].start);
+    }
+
+    #[test]
+    fn a_run_without_an_end_ends_when_the_next_one_starts() {
+        let line = |hour: u8, kind: &str| {
+            format!(r#"{{"timestamp":"2027-01-01T{hour:02}:00:00Z","event_type":"{kind}","accelerator":"A100"}}"#)
+        };
+        let lines = [line(1, "session_created"), line(2, "execution"), line(9, "session_created")];
+        let ends: Vec<_> =
+            events("work", lines.into_iter().map(Into::into)).into_iter().map(|run| (run.end, run.seen)).collect();
+        assert_eq!(ends[0].0, Some(ends[0].1));
+        assert_eq!((ends[0].1.to_string().as_str(), ends[1].0), ("2027-01-01T02:00:00Z", None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_that_is_not_text_hides_no_later_run() -> std::io::Result<()> {
+        let test = "runs::tests::a_line_that_is_not_text_hides_no_later_run";
+        let Some(base) = crate::shell::tests::den(test, &[])? else { return Ok(()) };
+        let folder = base.join(".config/colab-cli/history");
+        fs::create_dir_all(&folder)?;
+        let start = format!(r#"{{"timestamp":"{}","event_type":"session_created"}}"#, Timestamp::now());
+        fs::write(folder.join("work.jsonl"), [b"\xff\xfe\n", start.as_bytes()].concat())?;
+        assert_eq!(read(&[]).len(), 1);
+        Ok(())
     }
 
     #[test]

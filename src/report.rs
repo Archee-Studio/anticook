@@ -1,4 +1,4 @@
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::{
@@ -33,8 +33,11 @@ pub fn report(dishes: &[Dish], (picked, gpu): (&str, &str), at: Timestamp) -> Va
             });
             if let Some(plate) = &dish.plate {
                 row["used"] = json!(plate.used);
-                row["wasted"] = json!(plate.waste.map(f64::round));
-                row["until"] = json!(at + SignedDuration::from_mins(plate.minutes));
+                row["wasted"] = json!(plate.waste.filter(|_| dish.state == State::Cook).map(f64::round));
+                row["until"] = json!(plate.ends);
+                if plate.pool != "all" {
+                    row["pool"] = json!(plate.pool);
+                }
             }
             if let Some(units) = &account.units {
                 row["units"] = json!(units);
@@ -55,6 +58,41 @@ pub fn report(dishes: &[Dish], (picked, gpu): (&str, &str), at: Timestamp) -> Va
 mod tests {
     use super::*;
     use crate::{burn::rank, mock::load};
+
+    #[test]
+    fn a_report_names_the_moment_of_the_reset_to_the_second() {
+        let mut status =
+            load("rush", Timestamp::constant(1_798_722_034, 0)).unwrap_or_else(|err| unreachable!("{err}"));
+        status.accounts.retain(|account| account.title() == "claude work");
+        let ends = Timestamp::constant(1_798_812_000, 0);
+        status.accounts[0].quota.pools[0].windows[0].resets_at = ends;
+        let said = report(&rank(&status), ("lab", "T4"), status.at);
+        assert_eq!(said["accounts"][0]["until"], json!(ends));
+        assert_eq!(said["accounts"][0]["used"], json!(34.0));
+    }
+
+    #[test]
+    fn a_report_calls_nothing_wasted_on_an_account_that_waits() {
+        let status = load("closed", Timestamp::now()).unwrap_or_else(|err| unreachable!("{err}"));
+        let said = report(&rank(&status), ("lab", "T4"), status.at);
+        let rows = said["accounts"].as_array().into_iter().flatten();
+        let side = rows.filter(|row| row["name"] == "side" && row["tool"] == "claude").collect::<Vec<_>>();
+        assert_eq!((&side[0]["state"], &side[0]["wasted"]), (&json!("cooked"), &json!(null)));
+    }
+
+    #[test]
+    fn a_report_says_which_models_a_number_is_about() {
+        let status = load("rush", Timestamp::now()).unwrap_or_else(|err| unreachable!("{err}"));
+        let said = report(&rank(&status), ("lab", "T4"), status.at);
+        let pool = |title: &str| {
+            let rows = said["accounts"].as_array().into_iter().flatten();
+            let mut row = rows.filter(|row| title == format!("{} {}", row["tool"], row["name"]).replace('"', ""));
+            row.next().map(|row| row["pool"].clone())
+        };
+        assert_eq!(pool("agy home"), Some(json!("others")));
+        assert_eq!(pool("agy studio"), Some(json!("gemini")));
+        assert_eq!(pool("claude work"), Some(json!(null)));
+    }
 
     #[test]
     fn a_report_has_every_account_and_no_email() {

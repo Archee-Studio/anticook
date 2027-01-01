@@ -2,6 +2,8 @@ use std::env;
 
 use ratatui::{buffer::Buffer, style::Color};
 
+use super::theme::{Rgb, bright};
+
 pub const GROUND: Color = Color::Rgb(0x28, 0x2c, 0x33);
 pub const RAISED: Color = Color::Rgb(0x36, 0x3c, 0x46);
 pub const FAINT: Color = Color::Rgb(0x59, 0x60, 0x6e);
@@ -11,27 +13,41 @@ pub const BONE: Color = Color::Rgb(0xdc, 0xe0, 0xe5);
 pub const LIGHT: Color = Color::Rgb(0xff, 0xff, 0xff);
 pub const CRIMSON: Color = Color::Rgb(0xec, 0x2f, 0x50);
 pub const STEEL: Color = Color::Rgb(0x74, 0xad, 0xe8);
-
 pub const AMBER: Color = Color::Rgb(0xde, 0xc1, 0x84);
 
-const PAPER: [(Color, Color); 10] = [
-    (GROUND, Color::Rgb(0xfa, 0xfa, 0xfa)),
-    (RAISED, Color::Rgb(0xeb, 0xeb, 0xec)),
-    (FAINT, Color::Rgb(0xc0, 0xc0, 0xc4)),
-    (ASH, Color::Rgb(0x7e, 0x80, 0x86)),
-    (STONE, Color::Rgb(0x58, 0x58, 0x5a)),
-    (BONE, Color::Rgb(0x33, 0x34, 0x3a)),
-    (LIGHT, Color::Rgb(0x10, 0x11, 0x14)),
-    (CRIMSON, Color::Rgb(0xd0, 0x10, 0x3a)),
-    (STEEL, Color::Rgb(0x5c, 0x78, 0xe2)),
-    (AMBER, Color::Rgb(0x96, 0x73, 0x0f)),
-];
-
-pub fn light(buf: &mut Buffer) {
-    let paper = |color: Color| PAPER.iter().find(|(dark, _)| *dark == color).map_or(color, |(_, light)| *light);
+pub fn own(buf: &mut Buffer, ground: Option<Rgb>, ink: Option<Rgb>) {
+    let mix = |part: f64, plain: Color| {
+        let (Some(ground), Some(ink)) = (ground, ink) else { return plain };
+        let [red, green, blue] =
+            [0, 1, 2].map(|at| (f64::from(ground[at]) * (1.0 - part) + f64::from(ink[at]) * part).round() as u8);
+        Color::Rgb(red, green, blue)
+    };
+    let steel = if ground.is_some_and(bright) { Color::Blue } else { Color::LightBlue };
+    let inks = [
+        (FAINT, mix(0.3, Color::DarkGray)),
+        (ASH, mix(0.55, Color::DarkGray)),
+        (STONE, mix(0.75, Color::Reset)),
+        (BONE, Color::Reset),
+        (LIGHT, Color::Reset),
+        (CRIMSON, Color::Red),
+        (STEEL, steel),
+        (AMBER, Color::Yellow),
+        (GROUND, mix(0.0, Color::Black)),
+    ];
+    let backs = [
+        (GROUND, Color::Reset),
+        (RAISED, mix(0.1, Color::Reset)),
+        (BONE, mix(0.85, Color::Gray)),
+        (CRIMSON, Color::Red),
+        (AMBER, Color::Yellow),
+        (STEEL, steel),
+    ];
+    let find = |all: &[(Color, Color)], color: Color| {
+        all.iter().find(|(known, _)| *known == color).map_or(color, |(_, own)| *own)
+    };
     for cell in &mut buf.content {
-        let ink = if cell.bg == CRIMSON { GROUND } else { cell.fg };
-        (cell.fg, cell.bg) = (paper(ink), paper(cell.bg));
+        let ink = if [CRIMSON, AMBER, STEEL, BONE].contains(&cell.bg) { GROUND } else { cell.fg };
+        (cell.fg, cell.bg) = (find(&inks, ink), find(&backs, cell.bg));
     }
 }
 
@@ -74,9 +90,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_terminal_keeps_its_own_colors() {
+        let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 1));
+        for (cell, (ink, back)) in buf.content.iter_mut().zip([(CRIMSON, GROUND), (FAINT, RAISED), (LIGHT, CRIMSON)]) {
+            (cell.fg, cell.bg) = (ink, back);
+        }
+        let mut blind = buf.clone();
+        own(&mut buf, Some([0, 0, 0]), Some([200, 200, 200]));
+        let seen: Vec<_> = buf.content.iter().map(|cell| (cell.fg, cell.bg)).collect();
+        let gray = |part| Color::Rgb(part, part, part);
+        assert_eq!(seen, [(Color::Red, Color::Reset), (gray(60), gray(20)), (gray(0), Color::Red)]);
+        own(&mut blind, None, None);
+        assert!(
+            blind.content.iter().all(|cell| !matches!((cell.fg, cell.bg), (Color::Rgb(..), _) | (_, Color::Rgb(..))))
+        );
+    }
+
+    #[test]
     fn few_colors_stay_close() {
         assert_eq!(indexed(Color::Rgb(255, 255, 255)), Color::Indexed(255));
         assert_eq!(indexed(CRIMSON), Color::Indexed(16 + 36 * 5 + 1));
+        assert_eq!(indexed(STEEL), Color::Indexed(16 + 36 * 2 + 6 * 3 + 4));
         assert_eq!(indexed(GROUND), Color::Indexed(236));
     }
 }

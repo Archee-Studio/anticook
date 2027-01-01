@@ -1,0 +1,20 @@
+name: upstream
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  names:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: brew install --cask claude-code codex antigravity-cli
+      - run: brew install uv
+      - run: uv tool install google-colab-cli
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: cargo test --release --lib -- --ignored the_tools_still_know

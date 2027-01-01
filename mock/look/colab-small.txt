@@ -1,0 +1,76 @@
+
+    INBOX
+    cook runs train.py on colab lab
+
+
+    all 00         claude 0        codex 0        antigravity 0   colab  0
+    000% to waste  000% left       000% left      000% left       0 on
+    •●●●···●···●   •·●●●··●····●   •●··········   •·●·●········   •·······●·
+
+    account                 left               units  lasts     rate
+  ▌ colab  lab      picked  ●●●●•••●●●●●●●●●●●  0000  0d 00h    00.0  A000
+    colab  home             ●●················   000  ~0d             COOK
+    colab  spare            ··················     0                  COOKED
+    +      new account
+
+
+    USAGE                   ··•··•··•·•··●•••●   000    Pro   0m ago  refresh
+    cook            A000    ●●················ 00.00  0h 00m    now   train.py
+    eval            T0      ●●················  ~0.0  0h 00m    00 Jun
+    sweep           L0      ●●●●●●●●·········· ~00.0  00h             failed
+    embed           T0      ●●●●●●●··········· ~00.0  0h 00m    00 Jun
+
+    ↑↓ account  ←→ tool  Enter copy                     Shift+Tab  T0    L0
+
+
+ink
+
+    LLLLL
+    bbbb bbbb bbbbbbbb bb bbbbb bbb
+
+
+    sss aa         ssssss a        sssss a        sssssssssss a   .....  a
+    rrrr rr rrrrr  aaaa aaaa       aaaa aaaa      aaaa aaaa       y yy
+    brrlfffsfffs   rfrslffsffffs   bbffffffffff   rfrfsffffffff   yfffffffyf
+
+    aaaaaaa                 aaaa               aaaaa  aaaaa     aaaa
+  l sssss  LLL      yyyyyy  yyyyyyyyyyyyyyyyyy  llll  ll lll    yyyy  YYYY
+    sssss  SSSS             yyffffffffffffffff   sss  sss             LLLL
+    sssss  SSSSS            ffffffffffffffffff     s                  RRRRRR
+    s      sss sssssss
+
+
+    LLLLL                   ffyffyffyfyffyyyyy   lll    aaa   aa aaa  bbbbbbb
+    ssss            ssss    yyffffffffffffffff bbbbb  bb bbb    bbb   ssssssss
+    ssss            ss      ssffffffffffffffff  bbbb  bb bbb    bb bbb
+    sssss           ss      ssssssssffffffffff bbbbb  bbb             rrrrrr
+    sssss           ss      sssssssfffffffffff bbbbb  bb bbb    bb bbb
+
+    bb aaaaaaa  bb aaaa  bbbbb aaaa                     bbbbbbbbb  ..    ss
+
+
+back
+
+
+
+
+
+                                                                 YYYYYYY
+
+
+
+
+  ----------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+                                                                  YYYY
+

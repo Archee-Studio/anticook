@@ -1,10 +1,66 @@
+use std::{fs, path::Path};
+
 use jiff::Timestamp;
 use serde::Deserialize;
 
+use super::manual::{App, Manual};
 use super::{Home, Trouble, window};
 use crate::{
     quota::{Account, Banked, Pool, Quota},
     shell::Shell,
+};
+
+pub const MANUAL: Manual = Manual {
+    name: "codex",
+    title: "codex",
+    main: ".codex",
+    folder: ".codex-",
+    place: Some("CODEX_HOME"),
+    fresh: "cli_auth_credentials_store = \"file\"\n",
+    signs: &["config.toml", "auth.json"],
+    used: &["auth.json"],
+    login: &["login"],
+    auto: &["--approve-for-me"],
+    yolo: &["--dangerously-bypass-approvals-and-sandbox"],
+    logins: &["auth.json"],
+    private: &["state_5.sqlite"],
+    chats: Some("sessions"),
+    local: &[
+        "sessions",
+        "archived_sessions",
+        "thread-writer-locks",
+        "session_index.jsonl",
+        "history.jsonl",
+        "AGENTS.md",
+        "agents",
+        "themes",
+        "prompts",
+        "rules",
+    ],
+    over: &[
+        ("CODEX_API_KEY", "codex exec may bill this key, not your plan"),
+        ("CODEX_ACCESS_TOKEN", "every Codex account becomes this one"),
+        ("CODEX_SQLITE_HOME", "every Codex account keeps its chat list in one place"),
+        ("CODEX_HOME", "typing codex may open another account than cook shows"),
+    ],
+    app: App {
+        mac: &["Codex.app", "ChatGPT.app"],
+        windows: &["Microsoft/WindowsApps/ChatGPT.exe", "Microsoft/WindowsApps/Codex.exe"],
+        program: None,
+        open: &["app"],
+        takes: &[],
+    },
+    words: &[
+        "account/rateLimits/read",
+        "account/read",
+        "app-server",
+        "cli_auth_credentials_store",
+        "forced_login_method",
+        "model_provider",
+        "openai_base_url",
+        "rateLimitResetCredits",
+        "usedPercent",
+    ],
 };
 
 #[derive(Deserialize)]
@@ -106,6 +162,39 @@ pub fn login(answer: &str, account: &mut Account) -> Result<(), Trouble> {
         account.plan = person.plan_type.as_deref().and_then(plan);
     }
     Ok(())
+}
+
+pub struct Config {
+    pub elsewhere: bool,
+    pub forced: bool,
+    pub filed: bool,
+    pub keyring: bool,
+}
+
+fn plain(value: &str) -> &str {
+    let value = value.trim();
+    match value.chars().next() {
+        Some(mark @ ('"' | '\'')) => value[1..].split(mark).next().unwrap_or_default(),
+        _ => value.split('#').next().unwrap_or_default().trim(),
+    }
+}
+
+pub fn config(folder: &Path) -> Config {
+    let text = fs::read_to_string(folder.join("config.toml")).unwrap_or_default();
+    let top = |key: &str| {
+        let lines = text.lines().take_while(|line| !line.trim_start().starts_with('['));
+        lines
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .map(|(_, value)| plain(value))
+    };
+    let store = top("cli_auth_credentials_store");
+    Config {
+        elsewhere: top("model_provider").is_some_and(|name| name != "openai") || top("openai_base_url").is_some(),
+        forced: top("forced_login_method").is_some(),
+        filed: store == Some("file"),
+        keyring: store == Some("keyring"),
+    }
 }
 
 const ASK: &str = concat!(

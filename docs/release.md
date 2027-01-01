@@ -13,4 +13,6 @@
 | `anticook.json` | Scoop |
 | `checksums.txt` | the SHA-256 of each download |
 
+Once published, GitHub locks the tag and the files. Anyone can check that a download was built here, from this code: `gh attestation verify FILE --repo Archee-Studio/anticook`.
+
 The Linux program is linked with musl, so it runs on any distribution. The package is called `anticook` and the command `cook`. Homebrew's `cookcli` has a command of that name too, so only one of them can be linked.

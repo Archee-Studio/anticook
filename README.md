@@ -1,4 +1,4 @@
-<img alt="cook lists made-up Claude Code, Codex and Antigravity accounts. The one that wastes the most quota is on top." src=".github/assets/cook.png">
+<img alt="A screenshot of cook with made-up Claude Code, Codex and Antigravity accounts. The one that wastes the most quota is on top." src=".github/assets/cook.png">
 
 ## Which account goes stale first?
 
@@ -23,13 +23,14 @@ Agents have no screen, so they get `cook status --json`, and `cook --skill` teac
 | Key | Does |
 | --- | --- |
 | 1, 2 | do what the top of the page says |
-| type | search |
 | Up, Down | choose an account |
 | Left, Right | choose a tool |
-| Shift+Tab | auto or yolo, and on the `colab` tab the GPU; remembered |
-| Enter | cook |
-| Delete | hide an account that is signed out, stop a Colab machine |
-| Esc | clear the search, then quit |
+| Enter | open the tool |
+| Shift+Enter | open its desktop app |
+| Shift+Tab | auto or yolo |
+| a letter | search |
+
+[Every other key](docs/keys.md)
 
 **Yolo starts the tool with its permission checks off.** `cook` begins in auto and changes only when you do.
 
@@ -45,7 +46,7 @@ With the [Colab CLI](https://github.com/googlecolab/google-colab-cli) installed 
 
 It is early. We use it on macOS. On Linux and Windows the tests pass, but nobody has worked with it there for a day yet, so [tell us what broke](https://github.com/Archee-Studio/anticook/issues).
 
-With a [Nerd Font](https://www.nerdfonts.com) you get icons and round dots, without one plain text. If it guesses wrong, set `COOK_FONT` to `rich` or `plain`. It follows your terminal between light and dark.
+With a [Nerd Font](https://www.nerdfonts.com) you get icons and round dots, without one plain text. If it guesses wrong, set `COOK_FONT` to `rich` or `plain`. It wears the colors of your terminal, light or dark.
 
 ## Leftovers
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -7,14 +7,7 @@ use std::{
 use jiff::Timestamp;
 use ratatui::{
     DefaultTerminal,
-    crossterm::{
-        event::{
-            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-            MouseButton, MouseEventKind,
-        },
-        execute,
-        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
-    },
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     layout::Rect,
 };
 
@@ -22,20 +15,26 @@ use crate::{
     burn::{Dish, State, rank},
     login::letter,
     mock,
-    quota::{Account, GPUS, Status, Tool},
+    quota::{Account, GPUS, Status, Tool, minutes},
     reader::{Found, Reader},
     runs::Run,
-    tools::Mode,
+    tools::{Mode, app},
 };
 
 pub mod advice;
 pub mod font;
+#[cfg(test)]
+mod look;
+mod morph;
 pub mod page;
+pub mod pen;
 pub mod shade;
+pub mod stage;
 pub mod theme;
 
 use font::Font;
-use theme::{EVERY, Ear, Theme};
+use morph::Morph;
+use stage::{Over, Stage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -46,7 +45,15 @@ pub enum Hit {
     Tool(Tool),
     Order(usize),
     Gpu(usize),
-    Enter,
+    Key(KeyEvent),
+    Card,
+    Open(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sure {
+    Start,
+    Stop(String),
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +69,8 @@ pub enum End {
     Login(Account),
     New(Tool, String),
     Stop(Account),
+    Name(Account, String),
+    App(Account),
 }
 
 #[derive(Debug, Clone)]
@@ -73,53 +82,88 @@ pub struct View {
     pub query: String,
     pub filter: Option<Tool>,
     pub new: Option<New>,
+    pub name: Option<String>,
+    pub apps: Vec<Tool>,
     pub picked: String,
     pub gpu: String,
     pub rates: BTreeMap<String, f64>,
     copies: bool,
+    asks: bool,
+    inbox: Option<usize>,
+    sees: bool,
     pub mode: Mode,
     pub said: Option<String>,
     pub font: Font,
     pub playing: Duration,
     pub alive: bool,
-    pub waiting: bool,
+    pub now: Timestamp,
+    pub over: Over,
     scene: Option<usize>,
     touched: bool,
-    sure: bool,
+    sure: Option<Sure>,
+    wiped: bool,
+}
+
+const SOON: &str = "agents are coming soon";
+
+fn spell(name: &mut String, code: KeyCode) {
+    match code {
+        KeyCode::Backspace => drop(name.pop()),
+        KeyCode::Char(typed) if letter(typed.to_ascii_lowercase()) && name.len() < 24 => {
+            name.push(typed.to_ascii_lowercase());
+        }
+        _ => {}
+    }
+}
+
+fn within(tab: Option<Tool>, tool: Tool) -> bool {
+    tab.map_or(tool != Tool::Colab, |tab| tab == tool)
 }
 
 impl View {
     pub fn new(status: Status, mode: Mode) -> Self {
-        let all = rank(&status);
+        let (all, now) = (rank(&status), status.at);
         Self {
-            rows: all.iter().filter(|dish| dish.account.tool != Tool::Colab).cloned().collect(),
+            rows: all.iter().filter(|dish| within(None, dish.account.tool)).cloned().collect(),
             all,
             status,
             cursor: 0,
             query: String::new(),
             filter: None,
             new: None,
+            name: None,
+            apps: Vec::new(),
             picked: "main".into(),
             gpu: GPUS[0].name.into(),
             rates: BTreeMap::new(),
             copies: false,
+            asks: false,
+            inbox: None,
+            sees: true,
             mode,
             said: None,
             font: Font::Plain,
             playing: Duration::ZERO,
             alive: true,
-            waiting: false,
+            now,
+            over: Over::default(),
             scene: None,
             touched: false,
-            sure: false,
+            sure: None,
+            wiped: false,
         }
     }
 
     pub fn demo(scene: &str) -> Result<Self, String> {
-        let status = mock::load(scene, Timestamp::now())?;
+        Self::demo_at(scene, Timestamp::now())
+    }
+
+    pub fn demo_at(scene: &str, now: Timestamp) -> Result<Self, String> {
+        let status = mock::load(scene, now)?;
         let mut view = Self {
             scene: mock::SCENES.iter().position(|(name, _)| *name == scene),
             picked: "lab".into(),
+            apps: vec![Tool::Claude, Tool::Codex, Tool::Agy],
             ..Self::new(status, Mode::Auto)
         };
         view.learn();
@@ -151,8 +195,8 @@ impl View {
         self.rows.get(self.cursor)
     }
 
-    pub fn agents(&self) -> impl Iterator<Item = &Dish> {
-        self.all.iter().filter(|dish| dish.account.tool != Tool::Colab)
+    pub fn coders(&self) -> impl Iterator<Item = &Dish> {
+        self.all.iter().filter(|dish| within(None, dish.account.tool))
     }
 
     pub fn labs(&self) -> impl Iterator<Item = &Dish> {
@@ -165,6 +209,7 @@ impl View {
     }
 
     pub fn update(&mut self, found: Vec<Found>) {
+        let letter = self.mail().and_then(|at| advice::orders(self).into_iter().nth(at));
         for found in found {
             match found {
                 Found::News(news) if news.offline => {
@@ -175,12 +220,13 @@ impl View {
                 Found::Account(new) => {
                     let Some(old) = self.status.accounts.iter_mut().find(|old| old.same(&new)) else { continue };
                     let (last, hidden) = (old.last, old.hidden);
-                    if new.trouble.is_some() && !old.quota.pools.is_empty() {
+                    let kept = !old.quota.pools.is_empty() || (old.units.is_some() && new.units.is_none());
+                    if new.trouble.is_some() && kept {
                         (old.reading, old.trouble) = (false, new.trouble);
                     } else {
                         *old = *new;
                     }
-                    (old.last, old.hidden) = (last, hidden && !old.signed_in);
+                    (old.last, old.hidden) = (last, hidden);
                 }
             }
         }
@@ -197,15 +243,66 @@ impl View {
         self.all = all;
         self.sift();
         if let Some(chosen) = chosen {
-            self.cursor = self.rows.iter().position(|dish| dish.account.same(&chosen)).unwrap_or(0);
+            match self.rows.iter().position(|dish| dish.account.same(&chosen)) {
+                Some(at) => self.cursor = at,
+                None => (self.name, self.sure) = (None, None),
+            }
         }
         if on_new {
             self.cursor = self.rows.len();
         }
+        if let Some((letter, account)) = letter.and_then(|letter| Some((letter.renews, letter.open?))) {
+            let same = |order: &advice::Order| {
+                order.renews == letter && order.open.as_ref().is_some_and(|open| open.same(&account))
+            };
+            let orders = advice::orders(self);
+            let before = self.inbox.filter(|at| orders.get(*at).is_some_and(same));
+            self.inbox = before.or_else(|| orders.iter().position(same));
+            if self.inbox.is_none() {
+                self.choose(&account);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        self.now = Timestamp::now();
+        if minutes(self.status.at, self.now) > 0 {
+            self.update(Vec::new());
+        }
+    }
+
+    pub fn mail(&self) -> Option<usize> {
+        self.inbox.filter(|at| self.opens(*at))
+    }
+
+    pub fn shown(&self) -> Option<&Dish> {
+        let Some(at) = self.mail() else { return self.chosen() };
+        let account = advice::orders(self).into_iter().nth(at)?.open?;
+        self.all.iter().find(|dish| dish.account.same(&account))
+    }
+
+    fn letters(&self) -> Vec<usize> {
+        let orders = advice::orders(self);
+        (0..orders.len()).filter(|at| self.sees && orders[*at].open.is_some()).collect()
+    }
+
+    fn up(&mut self) {
+        match self.mail() {
+            Some(at) => self.inbox = self.letters().into_iter().rfind(|other| *other < at).or(Some(at)),
+            None if self.cursor == 0 => self.inbox = self.letters().pop(),
+            None => self.cursor -= 1,
+        }
+    }
+
+    fn down(&mut self) {
+        match self.mail() {
+            Some(at) => self.inbox = self.letters().into_iter().find(|other| *other > at),
+            None => self.cursor = (self.cursor + 1).min(self.end()),
+        }
     }
 
     pub fn on_new(&self) -> bool {
-        self.query.is_empty() && self.cursor == self.rows.len()
+        self.mail().is_none() && self.query.is_empty() && self.cursor == self.rows.len()
     }
 
     fn end(&self) -> usize {
@@ -224,11 +321,29 @@ impl View {
                 account.email.as_deref().unwrap_or_default()
             )
             .to_lowercase();
-            self.filter.map_or(account.tool != Tool::Colab, |tool| tool == account.tool)
-                && words.iter().all(|word| text.contains(word))
+            within(self.filter, account.tool) && words.iter().all(|word| text.contains(word))
         };
         self.rows = self.all.iter().filter(fits).cloned().collect();
         self.cursor = self.cursor.min(self.end());
+    }
+
+    fn widen(&mut self) {
+        let chosen = self.chosen().map(|dish| dish.account.clone());
+        self.cursor = 0;
+        self.sift();
+        if let Some(chosen) = chosen {
+            self.choose(&chosen);
+        }
+    }
+
+    fn reveal(&mut self, account: &Account) {
+        self.inbox = None;
+        self.query.clear();
+        if !within(self.filter, account.tool) {
+            self.filter = Some(Tool::Colab).filter(|tool| *tool == account.tool);
+        }
+        self.sift();
+        self.choose(account);
     }
 
     fn turn(&mut self, step: isize) {
@@ -240,14 +355,56 @@ impl View {
     }
 
     fn hide(&mut self) {
-        let Some(dish) = self.chosen().filter(|dish| dish.state == State::Out) else { return };
+        let Some(dish) = self.chosen() else { return };
         let (name, chosen) = (dish.name(), dish.account.clone());
         if let Some(account) = self.status.accounts.iter_mut().find(|account| account.same(&chosen)) {
             account.hidden = true;
         }
         self.all.retain(|dish| !dish.account.same(&chosen));
         self.sift();
-        self.said = Some(format!("{name} is hidden; its folder stays as it is"));
+        self.said = Some(format!("{name} is hidden and still signed in; add it again to bring it back"));
+    }
+
+    fn rename(&mut self, key: KeyEvent) -> Option<End> {
+        let name = self.name.as_mut()?;
+        match key.code {
+            KeyCode::Esc => self.name = None,
+            KeyCode::Enter => {
+                let (name, account) = (self.name.take()?, self.chosen()?.account.clone());
+                if name.is_empty() || name == account.name {
+                    return None;
+                }
+                if self.status.accounts.iter().any(|old| old.tool == account.tool && old.name == name) {
+                    self.said = Some(format!("{} {name} is taken", account.tool.name()));
+                    self.name = Some(name);
+                    return None;
+                }
+                if self.scene.is_none() {
+                    return Some(End::Name(account, name));
+                }
+                let old = self.status.accounts.iter_mut().find(|old| old.same(&account))?;
+                old.name = name;
+                self.touched = false;
+                self.update(Vec::new());
+            }
+            code => spell(name, code),
+        }
+        None
+    }
+
+    fn bring_back(&mut self, hidden: &Account) {
+        if let Some(account) = self.status.accounts.iter_mut().find(|account| account.same(hidden)) {
+            account.hidden = false;
+        }
+        self.asks = true;
+        self.update(Vec::new());
+        self.reveal(hidden);
+    }
+
+    pub fn choose(&mut self, account: &Account) {
+        if let Some(row) = self.rows.iter().position(|dish| dish.account.same(account)) {
+            (self.cursor, self.touched) = (row, true);
+        }
     }
 
     fn write(&mut self, key: KeyEvent) -> Option<End> {
@@ -261,12 +418,6 @@ impl View {
         match key.code {
             KeyCode::Left => new.tool = step(new.tool, -1),
             KeyCode::Right | KeyCode::Tab => new.tool = step(new.tool, 1),
-            KeyCode::Backspace => {
-                new.name.pop();
-            }
-            KeyCode::Char(typed) if letter(typed.to_ascii_lowercase()) && new.name.len() < 24 => {
-                new.name.push(typed.to_ascii_lowercase());
-            }
             KeyCode::Enter if new.tool.is_none() => self.said = Some("choose a tool with left and right first".into()),
             KeyCode::Enter if !new.name.is_empty() => {
                 let New { tool, name: typed } = self.new.take()?;
@@ -274,38 +425,56 @@ impl View {
                 let name = format!("{} {typed}", tool.name());
                 let old = self.status.accounts.iter().find(|old| old.tool == tool && old.name == typed);
                 match old {
+                    Some(old) if old.hidden => {
+                        let old = old.clone();
+                        self.bring_back(&old);
+                        self.said = Some(format!("{name} is back in the list"));
+                    }
                     Some(old) if old.signed_in => self.said = Some(format!("{name} is already in the list")),
-                    _ if self.scene.is_some() => self.said = Some(format!("would open the login for {name}")),
-                    Some(old) => return Some(End::Login(old.clone())),
-                    None => return Some(End::New(tool, typed)),
+                    Some(old) => return self.login(old.clone()),
+                    None => return self.go(End::New(tool, typed), format!("would open the login for {name}")),
                 }
             }
             KeyCode::Esc => self.new = None,
-            _ => {}
+            code => spell(&mut new.name, code),
         }
         None
     }
 
-    fn follows(&mut self, at: usize) -> bool {
-        let Some(account) = advice::orders(self).into_iter().nth(at).and_then(|order| order.open) else { return false };
-        self.query.clear();
-        if self.filter.is_some_and(|tool| tool != account.tool) {
-            self.filter = None;
+    fn opens(&self, at: usize) -> bool {
+        self.sees && advice::orders(self).get(at).is_some_and(|order| order.open.is_some())
+    }
+
+    fn follow(&mut self, at: usize, sure: bool) -> Option<End> {
+        let order = advice::orders(self).into_iter().nth(at)?;
+        let account = order.open?;
+        if order.renews {
+            return self.login(account);
         }
-        self.sift();
-        let row = self.rows.iter().position(|dish| dish.account.same(&account));
-        self.cursor = row.unwrap_or(self.cursor);
-        row.is_some()
+        let sure = sure && self.chosen().is_some_and(|dish| dish.account.same(&account));
+        self.reveal(&account);
+        self.cook(sure)
+    }
+
+    fn login(&mut self, account: Account) -> Option<End> {
+        let would = format!("would open the login for {}", account.title());
+        self.go(End::Login(account), would)
+    }
+
+    pub fn one(&self) -> String {
+        format!("{} {}", if self.gpu.starts_with(['A', 'L', 'H']) { "an" } else { "a" }, self.gpu)
     }
 
     fn pick(&mut self) {
         let Some(dish) = self.chosen() else { return };
         let (name, state) = (dish.account.name.clone(), dish.state);
+        self.copies = name == self.picked && state != State::Cooked;
         self.said = Some(match state {
-            State::Cooked => format!("agents now use {name}, but it has no units"),
-            _ => format!("agents now use {name} on a {}, command copied", self.gpu),
+            _ if self.copies => format!("copied  {}", advice::RUN),
+            State::Cooked => format!("your agents now use {name}, but it has no units"),
+            _ => format!("your agents now use {name} on {}", self.one()),
         });
-        (self.picked, self.copies) = (name, true);
+        self.picked = name;
     }
 
     fn go(&mut self, end: End, would: String) -> Option<End> {
@@ -316,18 +485,33 @@ impl View {
         Some(end)
     }
 
-    fn delete(&mut self, sure: bool) -> Option<End> {
-        let Some(dish) = self.chosen().filter(|dish| dish.state == State::On) else {
-            self.hide();
-            return None;
-        };
+    fn delete(&mut self, sure: Option<Sure>) -> Option<End> {
+        let dish = self.chosen()?;
         let (name, account) = (dish.name(), dish.account.clone());
+        if dish.state != State::On {
+            match sure {
+                Some(Sure::Stop(_)) => self.said = Some(format!("{name}: {}", dish.why)),
+                _ => self.hide(),
+            }
+            return None;
+        }
         let kinds = account.units.as_ref()?.kinds();
-        if sure {
+        if sure.is_some_and(|sure| sure == Sure::Stop(kinds.clone())) {
             return self.go(End::Stop(account), format!("would stop {kinds} on {name}"));
         }
-        (self.said, self.sure) = (Some(format!("Delete again stops {kinds}; the files on it are gone")), true);
+        self.said = Some(format!("Delete again stops {kinds}; the files on it are gone"));
+        self.sure = Some(Sure::Stop(kinds));
         None
+    }
+
+    fn app(&mut self) -> Option<End> {
+        let dish = self.chosen()?;
+        let (name, account) = (dish.name(), dish.account.clone());
+        if !self.apps.contains(&account.tool) {
+            self.said = Some(format!("the {} app is not on this computer", account.tool.title()));
+            return None;
+        }
+        self.go(End::App(account), format!("would open the app of {name}"))
     }
 
     fn cook(&mut self, sure: bool) -> Option<End> {
@@ -349,35 +533,81 @@ impl View {
             _ => None,
         };
         if let Some(warning) = warning.filter(|_| !sure) {
-            (self.said, self.sure) = (Some(warning), true);
+            (self.said, self.sure) = (Some(warning), Some(Sure::Start));
             return None;
         }
-        let end = if dish.state == State::Out { End::Login(account) } else { End::Start(account) };
-        if self.scene.is_some() {
-            self.said = Some(match end {
-                End::Login(_) => format!("would open the login for {name}"),
-                _ => format!("would start {name} in {} mode", if self.mode == Mode::Yolo { "yolo" } else { "auto" }),
-            });
-            return None;
+        if dish.state == State::Out {
+            return self.login(account);
         }
-        Some(end)
+        let mode = if self.mode == Mode::Yolo { "yolo" } else { "auto" };
+        self.go(End::Start(account), format!("would start {name} in {mode} mode"))
+    }
+
+    pub fn renews(&self) -> Option<&Dish> {
+        self.coders().find(|dish| {
+            let left = dish.account.login_until.map(|at| minutes(self.status.at, at));
+            dish.state != State::Out && left.is_some_and(|left| left <= 7 * 1440)
+        })
     }
 
     pub fn press(&mut self, key: KeyEvent) -> Option<End> {
-        let sure = std::mem::take(&mut self.sure);
+        self.over = Over::default();
+        let (sure, wiped) = (self.sure.take(), std::mem::take(&mut self.wiped));
         (self.said, self.touched) = (None, true);
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Some(End::Quit);
         }
-        if matches!(key.code, KeyCode::Char(_)) && [KeyModifiers::CONTROL, KeyModifiers::ALT].contains(&key.modifiers) {
+        if key.code == KeyCode::F(5) {
+            self.asks = true;
+            return None;
+        }
+        let held = key.modifiers - KeyModifiers::SHIFT;
+        let typed = held.is_empty() || held == KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let shortcut = matches!(key.code, KeyCode::Char(_)) && !typed;
+        if self.name.is_some() {
+            return if shortcut { None } else { self.rename(key) };
+        }
+        if let Some(at) = self.mail() {
+            let held = key.modifiers;
+            match key.code {
+                KeyCode::Enter if held.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                    let account = self.shown()?.account.clone();
+                    self.reveal(&account);
+                    return self.app();
+                }
+                KeyCode::Enter => return self.follow(at, sure == Some(Sure::Start)),
+                KeyCode::Char(' ') => {
+                    self.said = Some(SOON.into());
+                    return None;
+                }
+                KeyCode::Delete | KeyCode::Backspace => return None,
+                KeyCode::Char(_) if held.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => return None,
+                KeyCode::Esc => {
+                    self.inbox = None;
+                    return None;
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::BackTab | KeyCode::F(_) => {}
+                _ => self.inbox = None,
+            }
+        } else {
+            self.inbox = None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && self.new.is_none() {
+            match (key.code, self.chosen()) {
+                (KeyCode::Char('r'), Some(dish)) => self.name = Some(dish.account.name.clone()),
+                (KeyCode::Char('l'), Some(dish)) => return self.login(dish.account.clone()),
+                _ => {}
+            }
+        }
+        if shortcut {
             return None;
         }
         if self.new.is_some() {
             return self.write(key);
         }
         match key.code {
-            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down => self.cursor = (self.cursor + 1).min(self.end()),
+            KeyCode::Up => self.up(),
+            KeyCode::Down => self.down(),
             KeyCode::Left => self.turn(-1),
             KeyCode::Right => self.turn(1),
             KeyCode::BackTab if self.filter == Some(Tool::Colab) => {
@@ -385,32 +615,42 @@ impl View {
                 self.gpu = GPUS[at % GPUS.len()].name.into();
             }
             KeyCode::BackTab => self.mode = if self.mode == Mode::Yolo { Mode::Auto } else { Mode::Yolo },
-            KeyCode::Enter => return self.cook(sure),
-            KeyCode::Esc if !self.query.is_empty() || self.filter.is_some() => {
+            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => return self.app(),
+            KeyCode::Enter => return self.cook(sure == Some(Sure::Start)),
+            KeyCode::Esc if !self.query.is_empty() => {
                 self.query.clear();
+                self.widen();
+            }
+            KeyCode::Esc if self.filter.is_some() => {
                 self.filter = None;
-                self.sift();
+                self.widen();
             }
             KeyCode::Esc => return Some(End::Quit),
-            KeyCode::Backspace | KeyCode::Delete if self.query.is_empty() => return self.delete(sure),
-            KeyCode::Backspace => {
+            KeyCode::Backspace if wiped && self.query.is_empty() => self.wiped = true,
+            KeyCode::Backspace if !self.query.is_empty() => {
                 self.query.pop();
-                self.sift();
+                self.wiped = true;
+                self.widen();
             }
+            KeyCode::Backspace | KeyCode::Delete => return self.delete(sure),
             KeyCode::F(3) => {
                 if let Some(Ok(view)) =
                     self.scene.map(|scene| Self::demo(mock::SCENES[(scene + 1) % mock::SCENES.len()].0))
                 {
-                    *self =
-                        Self { font: self.font, playing: self.playing, mode: self.mode, gpu: self.gpu.clone(), ..view };
+                    *self = Self {
+                        font: self.font,
+                        playing: self.playing,
+                        mode: self.mode,
+                        gpu: self.gpu.clone(),
+                        apps: self.apps.clone(),
+                        ..view
+                    };
                 }
             }
-            KeyCode::Char(digit @ '1'..='9')
-                if self.query.is_empty() && self.follows(digit as usize - '1' as usize) =>
-            {
-                return self.cook(sure);
+            KeyCode::Char(digit @ '1'..='9') if self.query.is_empty() && self.opens(digit as usize - '1' as usize) => {
+                return self.follow(digit as usize - '1' as usize, sure == Some(Sure::Start));
             }
-            KeyCode::Char(' ') if self.query.is_empty() => {}
+            KeyCode::Char(' ') if self.query.is_empty() => self.said = Some(SOON.into()),
             KeyCode::Char(letter) => {
                 self.query.push(letter);
                 self.cursor = 0;
@@ -422,29 +662,38 @@ impl View {
     }
 
     pub fn click(&mut self, hit: Hit) -> Option<End> {
-        let sure = std::mem::take(&mut self.sure);
-        (self.said, self.touched) = (None, true);
+        if let Hit::Key(key) = hit {
+            return self.press(key);
+        }
+        let sure = self.sure.take();
+        (self.said, self.touched, self.wiped) = (None, true, false);
         if let (Hit::Tool(tool), Some(new)) = (hit, &mut self.new) {
             new.tool = Some(tool);
             return None;
         }
-        self.new = None;
+        if (self.new.is_some() && hit == Hit::New) || (self.name.is_some() && hit == Hit::Row(self.cursor)) {
+            return None;
+        }
+        (self.new, self.name) = (None, None);
+        let row = self.mail().map_or(self.cursor, |_| usize::MAX);
+        if hit != Hit::Card {
+            self.inbox = None;
+        }
         match hit {
-            Hit::Tool(_) => {}
+            Hit::Tool(_) | Hit::Card | Hit::Key(_) => {}
             Hit::New => {
                 self.cursor = self.rows.len();
-                return self.cook(sure);
+                return self.cook(sure == Some(Sure::Start));
             }
-            Hit::Row(row) if row == self.cursor => return self.cook(sure),
-            Hit::Row(row) => self.cursor = row,
+            Hit::Row(at) if at == row => return self.cook(sure == Some(Sure::Start)),
+            Hit::Row(at) => self.cursor = at,
             Hit::Mode(mode) => self.mode = mode,
-            Hit::Enter => return self.cook(sure),
+            Hit::Open(link) => match app::browse(link) {
+                Ok(()) => {}
+                Err(err) => self.said = Some(err.to_string()),
+            },
+            Hit::Order(at) => return self.follow(at, sure == Some(Sure::Start)),
             Hit::Gpu(at) => self.gpu = GPUS[at].name.into(),
-            Hit::Order(at) => {
-                if self.follows(at) {
-                    return self.cook(sure);
-                }
-            }
             Hit::Filter(filter) => {
                 self.filter = filter;
                 self.cursor = 0;
@@ -455,15 +704,19 @@ impl View {
     }
 }
 
-pub fn run(view: &mut View, reader: Option<&mut Reader>, picked: &dyn Fn(&str, &str)) -> io::Result<End> {
-    let mut terminal = ratatui::init();
-    let result = execute!(io::stdout(), EnableMouseCapture).and_then(|()| serve(&mut terminal, view, reader, picked));
-    let _ = execute!(io::stdout(), DisableMouseCapture);
-    ratatui::restore();
+#[derive(Debug, Clone, Copy)]
+pub enum Keep<'a> {
+    Colab(&'a str, &'a str),
+    Status(&'a Status),
+}
+
+pub fn run(view: &mut View, reader: Option<&mut Reader>, keep: &dyn Fn(Keep)) -> io::Result<End> {
+    let mut terminal = stage::enter()?;
+    let result = serve(&mut terminal, view, reader, keep);
+    stage::leave();
     result
 }
 
-pub const LINE: &str = "You can use a GPU with cook colab. Run cook --skill first, it tells you how.";
 const COPY: &str = "\x1b]52;c;WW91IGNhbiB1c2UgYSBHUFUgd2l0aCBjb29rIGNvbGFiLiBSdW4gY29vayAtLXNraWxsIGZpcnN0LCBpdCB0ZWxscyB5b3UgaG93Lg==\x07";
 
 fn copy() -> io::Result<()> {
@@ -479,72 +732,46 @@ fn serve(
     terminal: &mut DefaultTerminal,
     view: &mut View,
     mut reader: Option<&mut Reader>,
-    picked: &dyn Fn(&str, &str),
+    keep: &dyn Fn(Keep),
 ) -> io::Result<End> {
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
-    let mut early = VecDeque::new();
-    let full = shade::full();
+    let mut morph = Morph::default();
+    let mut stage = Stage::here()?;
     let start = Instant::now();
     let mut active = Instant::now();
-    let mut ear = Ear::here();
     loop {
-        ear.ask()?;
-        if let Some(wait) = ear.wait() {
-            if event::poll(wait)? {
-                let event = event::read()?;
-                if !ear.hears(&event) {
-                    early.push_back(event);
-                }
-            } else {
-                ear.rest();
-            }
-            continue;
-        }
         view.playing = start.elapsed();
+        view.tick();
+        let mut waiting = false;
         if let Some(reader) = &mut reader {
             let found = reader.take();
-            view.waiting = reader.left() > 0;
+            waiting = reader.left() > 0;
             if !found.is_empty() {
                 view.update(found);
+                if !waiting {
+                    keep(Keep::Status(&view.status));
+                }
             }
         }
-        view.alive = active.elapsed() < REST || view.waiting;
-        let wait = match view.alive {
-            true => FRAME,
-            false => TICK,
-        };
-        let wait = if ear.asks() { wait.min(EVERY) } else { wait };
-        let drawn = Instant::now();
-        execute!(io::stdout(), BeginSynchronizedUpdate)?;
-        terminal.draw(|frame| {
-            hits = page::draw(frame.buffer_mut(), view);
-            if ear.theme == Some(Theme::Light) {
-                shade::light(frame.buffer_mut());
-            }
-            if !full {
-                shade::thin(frame.buffer_mut());
-            }
-        })?;
-        execute!(io::stdout(), EndSynchronizedUpdate)?;
-        let event = match early.pop_front() {
-            Some(event) => event,
-            None if event::poll(wait.saturating_sub(drawn.elapsed()))? => event::read()?,
-            None => continue,
-        };
-        if ear.hears(&event) {
-            continue;
-        }
+        view.alive = active.elapsed() < REST || waiting || morph.moving();
+        stage.draw(terminal, |buf| hits = page::alive(buf, view, &mut morph))?;
+        view.sees = hits.iter().any(|(_, hit)| matches!(hit, Hit::Order(_)));
+        stage.point(view.over.at.and_then(|spot| stage::under(&hits, spot)).is_some_and(|hit| hit != Hit::Card))?;
+        let Some(event) = stage.next(if view.alive { FRAME } else { TICK })? else { continue };
         active = Instant::now();
         let before = (view.picked.clone(), view.gpu.clone());
         let end = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => view.press(key),
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp if view.cursor == 0 => None,
                 MouseEventKind::ScrollUp => view.press(KeyCode::Up.into()),
                 MouseEventKind::ScrollDown => view.press(KeyCode::Down.into()),
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let spot = (mouse.column, mouse.row).into();
-                    let hit = hits.iter().rev().find(|(area, _)| area.contains(spot)).map(|(_, hit)| *hit);
-                    hit.and_then(|hit| view.click(hit))
+                    stage::under(&hits, (mouse.column, mouse.row)).and_then(|hit| view.click(hit))
+                }
+                MouseEventKind::Moved => {
+                    view.over.moved(mouse.column, mouse.row);
+                    None
                 }
                 _ => None,
             },
@@ -554,14 +781,14 @@ fn serve(
             copy()?;
         }
         if (&view.picked, &view.gpu) != (&before.0, &before.1) {
-            picked(&view.picked, &view.gpu);
+            keep(Keep::Colab(&view.picked, &view.gpu));
         }
         if let Some(end) = end {
             return Ok(end);
         }
         if let Some(reader) = &mut reader {
-            if reader.old() {
-                view.status = reader.again(&view.status);
+            if let Some(status) = reader.again(&view.status, &mut view.asks) {
+                view.status = status;
                 view.update(Vec::new());
             }
             reader.near(&view.rows, view.cursor);
@@ -611,10 +838,59 @@ mod tests {
     }
 
     #[test]
-    fn a_shortcut_is_not_a_search() {
+    fn enter_opens_the_tool_and_shift_enter_its_app() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        let shifted = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert!(matches!(view.press(KeyCode::Enter.into()), Some(End::Start(_))));
+        assert!(view.press(shifted).is_none() && view.said.is_some());
+        view.apps = Tool::ALL.into();
+        assert!(matches!(view.press(shifted), Some(End::App(_))));
+        assert!(view.press(KeyCode::Char(' ').into()).is_none() && view.said.as_deref() == Some(SOON));
+        view.press(KeyCode::Char('a').into());
+        assert!(view.press(KeyCode::Char(' ').into()).is_none() && view.query == "a ");
+    }
+
+    #[test]
+    fn up_from_the_first_row_reaches_the_inbox_and_enter_opens_it() {
         let mut view = demo();
-        view.press(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
-        assert!(view.query.is_empty());
+        let first = view.chosen().map(Dish::name);
+        view.press(KeyCode::Up.into());
+        assert_eq!((view.mail(), view.cursor), (Some(1), 0));
+        view.press(KeyCode::Up.into());
+        view.press(KeyCode::Up.into());
+        assert_eq!((view.mail(), view.shown().map(Dish::name)), (Some(0), Some("codex lab".into())));
+        assert!(view.press(KeyCode::Delete.into()).is_none() && view.sure.is_none());
+        view.press(KeyCode::Down.into());
+        view.press(KeyCode::Down.into());
+        assert_eq!((view.mail(), view.shown().map(Dish::name)), (None, first));
+        view.press(KeyCode::Up.into());
+        view.press(KeyCode::Up.into());
+        view.press(KeyCode::Enter.into());
+        assert_eq!((view.mail(), view.chosen().map(Dish::name)), (None, Some("codex lab".into())));
+        assert!(view.said.is_some_and(|said| said.contains("codex lab")));
+    }
+
+    #[test]
+    fn a_digit_follows_the_order_on_top_from_any_tab() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.click(Hit::Filter(Some(Tool::Agy)));
+        assert!(matches!(view.press(KeyCode::Char('1').into()), Some(End::Start(lab)) if lab.title() == "codex lab"));
+        assert!(view.press(KeyCode::Char('2').into()).is_none() && view.said.is_some());
+        assert!(matches!(view.press(KeyCode::Char('2').into()), Some(End::Start(night)) if night.name == "night"));
+        view.press(KeyCode::Char('9').into());
+        assert_eq!(view.query, "9");
+    }
+
+    #[test]
+    fn a_hidden_account_comes_back_when_you_add_it_again() {
+        let mut view = demo();
+        let (count, account) = (view.all.len(), view.rows[1].account.clone());
+        view.press(KeyCode::Down.into());
+        view.press(KeyCode::Delete.into());
+        assert_eq!(view.all.len(), count - 1);
+        view.new = Some(New { tool: Some(account.tool), name: account.name.clone() });
+        view.press(KeyCode::Enter.into());
+        assert!(view.all.len() == count && view.chosen().is_some_and(|dish| dish.account.same(&account)));
     }
 
     #[test]
@@ -682,21 +958,9 @@ mod tests {
         let mode = view.mode;
         view.press(KeyCode::BackTab.into());
         assert_eq!((view.gpu.as_str(), view.mode), ("L4", mode));
-        assert!(GPUS.iter().any(|gpu| gpu.name == view.gpu));
         view.click(Hit::Filter(None));
         view.press(KeyCode::BackTab.into());
         assert!(view.gpu == "L4" && view.mode != mode);
-    }
-
-    #[test]
-    fn a_digit_follows_the_order_on_top_from_any_tab() {
-        let mut view = View::new(demo().status, Mode::Auto);
-        view.click(Hit::Filter(Some(Tool::Agy)));
-        assert!(matches!(view.press(KeyCode::Char('1').into()), Some(End::Start(lab)) if lab.title() == "codex lab"));
-        assert!(view.press(KeyCode::Char('2').into()).is_none() && view.said.is_some());
-        assert!(matches!(view.press(KeyCode::Char('2').into()), Some(End::Start(night)) if night.name == "night"));
-        view.press(KeyCode::Char('9').into());
-        assert_eq!(view.query, "9");
     }
 
     #[test]
@@ -709,6 +973,10 @@ mod tests {
         );
     }
 
+    fn says(note: &advice::Note, word: &str) -> bool {
+        note.cells.as_ref().is_some_and(|cells| cells[3].contains(word))
+    }
+
     fn card(view: &View, name: &str) -> Vec<advice::Note> {
         view.labs().find(|dish| dish.account.name == name).map(|dish| advice::notes(view, dish)).unwrap_or_default()
     }
@@ -717,29 +985,29 @@ mod tests {
     fn a_colab_account_shows_what_agents_did_with_it() {
         let mut view = demo();
         let names = |notes: Vec<advice::Note>| notes.into_iter().map(|note| note.name).collect::<Vec<_>>();
-        assert_eq!(names(card(&view, "lab")), ["cook", "eval", "sweep", "embed", "warmup"]);
+        assert_eq!(names(card(&view, "lab"))[..5], ["cook", "eval", "sweep", "embed", "warmup"]);
         assert_eq!(names(card(&view, "home")), ["notebook", "probe"]);
-        assert!(card(&view, "lab")[0].text.ends_with("train.py") && card(&view, "lab")[2].text.ends_with("failed"));
+        assert!(says(&card(&view, "lab")[0], "train.py") && says(&card(&view, "lab")[2], "failed"));
         view.status.runs.clear();
         let empty = card(&view, "home");
         assert!(
-            empty[0].look == advice::Look::Button && empty[1..].iter().all(|note| note.look == advice::Look::Ghost)
+            empty[0].look == advice::Kind::Button && empty[1..].iter().all(|note| note.look == advice::Kind::Ghost)
         );
-        assert_eq!(empty[1].text.trim(), "~1.2 units");
-        assert!(card(&view, "spare").iter().all(|note| note.look == advice::Look::Ghost));
+        assert!(empty[1].cells.as_ref().is_some_and(|cells| cells[0] == "~1.2"));
+        assert!(card(&view, "spare").iter().all(|note| note.look == advice::Kind::Ghost));
     }
 
     #[test]
     fn a_machine_that_does_nothing_is_called_out() {
         let mut view = demo();
         view.click(Hit::Filter(Some(Tool::Colab)));
-        assert!(advice::orders(&view)[0].why.contains("A100 on"));
+        assert!(advice::orders(&view)[0].why.contains("train.py"));
         for units in view.status.accounts.iter_mut().filter_map(|account| account.units.as_mut()) {
             units.machines.iter_mut().for_each(|machine| machine.doing = Some(String::new()));
         }
         view.update(Vec::new());
         assert!(advice::orders(&view)[0].why.contains("does nothing"));
-        assert!(card(&view, "lab")[0].text.contains("idle"));
+        assert!(says(&card(&view, "lab")[0], "idle"));
     }
 
     #[test]
@@ -752,16 +1020,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_signed_out_account_can_be_hidden() {
+    fn an_account_gets_a_new_name_but_never_a_taken_one() {
         let mut view = demo();
-        let count = view.rows.len();
-        view.press(KeyCode::Delete.into());
-        assert_eq!(view.rows.len(), count);
-        view.cursor = count - 1;
-        view.press(KeyCode::Backspace.into());
-        assert_eq!((view.rows.len(), view.status.accounts.iter().filter(|old| old.hidden).count()), (count - 1, 1));
-        view.update(Vec::new());
-        assert_eq!(view.rows.len(), count - 1);
+        let old = view.rows[1].account.clone();
+        let taken = view.rows.iter().find(|dish| dish.account.tool == old.tool && dish.account.name != old.name);
+        let taken = taken.map(|dish| dish.account.name.clone()).unwrap_or_default();
+        view.press(KeyCode::Down.into());
+        for typed in [taken.as_str(), "press"] {
+            view.press(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+            (0..24).for_each(|_| drop(view.press(KeyCode::Backspace.into())));
+            typed.chars().for_each(|letter| drop(view.press(KeyCode::Char(letter).into())));
+            view.press(KeyCode::Enter.into());
+            view.press(KeyCode::Esc.into());
+        }
+        let count = |name: &str| {
+            view.status.accounts.iter().filter(|account| account.tool == old.tool && account.name == name).count()
+        };
+        assert_eq!((count(&taken), count("press"), count(&old.name)), (1, 1, 0));
     }
 
     #[test]
@@ -770,5 +1045,428 @@ mod tests {
         view.cursor = view.rows.iter().position(|dish| dish.state == State::Cooked).unwrap_or(0);
         assert!(view.press(KeyCode::Enter.into()).is_none() && view.said.is_some());
         assert!(matches!(view.press(KeyCode::Enter.into()), Some(End::Start(_))));
+    }
+
+    #[test]
+    fn a_warning_to_stop_a_machine_never_hides_the_account_once_it_is_off() {
+        let mut view = lab(0);
+        let mut account = view.rows[0].account.clone();
+        view.press(KeyCode::Delete.into());
+        account.units.iter_mut().for_each(|units| (units.on, units.rate, units.machines) = (0, 0.0, Vec::new()));
+        view.update(vec![Found::Account(Box::new(account.clone()))]);
+        assert!(view.press(KeyCode::Delete.into()).is_none());
+        assert!(view.chosen().is_some_and(|dish| dish.account.same(&account)), "{:?}", view.said);
+    }
+
+    #[test]
+    fn a_machine_that_came_after_the_warning_is_warned_about_too() {
+        let mut view = lab(0);
+        let mut account = view.rows[0].account.clone();
+        view.press(KeyCode::Delete.into());
+        if let Some(units) = &mut account.units {
+            units.on += 1;
+            units.machines.push(crate::quota::Machine {
+                name: None,
+                id: "late".into(),
+                kind: "H100".into(),
+                doing: None,
+            });
+        }
+        view.update(vec![Found::Account(Box::new(account))]);
+        assert!(view.press(KeyCode::Delete.into()).is_none());
+        assert!(view.said.as_ref().is_some_and(|said| said.contains("H100")));
+        assert!(matches!(view.press(KeyCode::Delete.into()), Some(End::Stop(_))));
+    }
+
+    fn control(letter: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn a_warning_and_a_new_name_go_with_the_account_they_were_for() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        let windows = view.status.accounts.iter_mut().flat_map(|account| &mut account.quota.pools);
+        windows.flat_map(|pool| &mut pool.windows).for_each(|window| window.used = 100.0);
+        view.update(Vec::new());
+        let lose = |view: &mut View| {
+            let gone = view.chosen().map(|dish| dish.account.clone());
+            view.status.accounts.retain(|account| gone.as_ref().is_some_and(|gone| !gone.same(account)));
+            view.update(Vec::new());
+        };
+        view.press(KeyCode::Down.into());
+        view.press(KeyCode::Enter.into());
+        lose(&mut view);
+        assert_eq!((view.cursor, view.chosen().map(|dish| dish.state)), (1, Some(State::Cooked)));
+        assert!(view.press(KeyCode::Enter.into()).is_none(), "the warning was for another account");
+        view.press(control('r'));
+        view.press(KeyCode::Char('x').into());
+        lose(&mut view);
+        assert_eq!(view.name, None);
+    }
+
+    #[test]
+    fn the_inbox_keeps_its_account_when_the_lines_change() {
+        let mut view = demo();
+        view.press(KeyCode::Up.into());
+        let (night, others): (Vec<_>, Vec<_>) =
+            view.status.accounts.clone().into_iter().partition(|account| account.title() == "claude night");
+        assert_eq!((view.mail(), view.shown().map(Dish::name)), (Some(1), Some("claude night".into())));
+        let burnt = |mut account: Account, used: f64| {
+            account.quota.pools.iter_mut().flat_map(|pool| &mut pool.windows).for_each(|window| window.used = used);
+            Found::Account(Box::new(account))
+        };
+        view.update(others.into_iter().map(|account| burnt(account, 100.0)).collect());
+        assert_eq!((view.mail(), view.shown().map(Dish::name)), (Some(0), Some("claude night".into())));
+        view.update(night.into_iter().map(|account| burnt(account, 50.0)).collect());
+        let first = advice::orders(&view)[0].open.is_some();
+        assert_eq!((view.mail(), view.shown().map(Dish::name)), (first.then_some(0), Some("claude night".into())));
+    }
+
+    #[test]
+    fn an_inbox_that_is_not_on_the_screen_opens_nothing() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.press(KeyCode::Up.into());
+        view.sees = false;
+        let first = view.rows[0].name();
+        assert!(matches!(view.press(KeyCode::Enter.into()), Some(End::Start(account)) if account.title() == first));
+        view.press(KeyCode::Char('2').into());
+        assert_eq!(view.query, "2");
+        view.press(KeyCode::Esc.into());
+        view.sees = true;
+        assert_eq!(view.mail(), None);
+    }
+
+    #[test]
+    fn a_shortcut_is_not_a_letter_of_a_name_or_a_search() {
+        let mut view = demo();
+        let name = view.rows[0].account.name.clone();
+        (0..2).for_each(|_| drop(view.press(control('r'))));
+        view.press(control('l'));
+        assert_eq!(view.name, Some(name));
+        view.press(KeyCode::Esc.into());
+        for held in [KeyModifiers::CONTROL, KeyModifiers::SUPER, KeyModifiers::CONTROL | KeyModifiers::SHIFT] {
+            view.press(KeyEvent::new(KeyCode::Char('a'), held));
+        }
+        assert_eq!(view.query, "");
+        view.press(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert_eq!(view.query, "@");
+    }
+
+    #[test]
+    fn a_click_on_enter_or_esc_does_what_the_key_does_while_you_type_a_name() {
+        let hit = |code: KeyCode| Hit::Key(code.into());
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.press(control('r'));
+        assert!(view.click(hit(KeyCode::Esc)).is_none() && view.name.is_none());
+        view.press(control('r'));
+        view.press(KeyCode::Char('x').into());
+        assert!(matches!(view.click(hit(KeyCode::Enter)), Some(End::Name(_, name)) if name.ends_with('x')));
+        view.new = Some(New { tool: Some(Tool::Codex), name: "spare".into() });
+        assert!(matches!(view.click(hit(KeyCode::Enter)), Some(End::New(Tool::Codex, name)) if name == "spare"));
+    }
+
+    #[test]
+    fn a_click_on_the_name_you_type_keeps_it() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.press(control('r'));
+        view.press(KeyCode::Char('x').into());
+        assert!(view.click(Hit::Row(0)).is_none() && view.name.is_some());
+        view.click(Hit::Row(1));
+        assert!(view.name.is_none() && view.cursor == 1);
+        view.click(Hit::New);
+        view.press(KeyCode::Char('x').into());
+        view.click(Hit::New);
+        assert!(view.new.is_some_and(|new| new.name == "x"));
+    }
+
+    #[test]
+    fn f5_asks_again_while_you_type_a_name() {
+        let mut view = demo();
+        view.press(control('r'));
+        view.press(KeyCode::F(5).into());
+        assert!(view.asks && view.name.is_some());
+    }
+
+    #[test]
+    fn holding_backspace_clears_a_search_and_hides_nothing() {
+        let mut view = demo();
+        let count = view.all.len();
+        view.press(KeyCode::Char('a').into());
+        (0..5).for_each(|_| drop(view.press(KeyCode::Backspace.into())));
+        assert_eq!((view.query.as_str(), view.all.len()), ("", count));
+        view.press(KeyCode::Down.into());
+        view.press(KeyCode::Backspace.into());
+        assert_eq!(view.all.len(), count - 1);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_old_units() {
+        let mut view = lab(0);
+        let old = view.rows[0].account.clone();
+        let mut account = Account::blank(Tool::Colab, old.name.clone(), None);
+        (account.trouble, account.reading) = (Some("no answer in time".into()), false);
+        view.update(vec![Found::Account(Box::new(account))]);
+        assert!(view.chosen().is_some_and(|dish| dish.state == State::On && dish.account.trouble.is_some()));
+        assert_eq!(view.chosen().map(|dish| &dish.account.units), Some(&old.units));
+    }
+
+    fn shake(view: &mut View, dice: &mut impl FnMut(usize) -> usize) {
+        let accounts = &mut view.status.accounts;
+        let at = dice(accounts.len());
+        let mut account = accounts[at].clone();
+        match dice(6) {
+            0 if accounts.len() > 4 => drop(accounts.remove(at)),
+            1 => (account.trouble, account.units) = (Some("no answer in time".into()), None),
+            2 => account.signed_in = !account.signed_in,
+            3 => account.units.iter_mut().for_each(|units| (units.on, units.machines) = (0, Vec::new())),
+            _ => {
+                let used = [0.0, 40.0, 100.0][dice(3)];
+                let windows = account.quota.pools.iter_mut().flat_map(|pool| &mut pool.windows);
+                windows.for_each(|window| window.used = used);
+            }
+        }
+        view.update(vec![Found::Account(Box::new(account))]);
+    }
+
+    #[test]
+    fn whatever_is_pressed_acts_on_the_account_on_the_screen() {
+        const CODES: [KeyCode; 16] = [
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::BackTab,
+            KeyCode::Tab,
+            KeyCode::F(5),
+            KeyCode::Char('a'),
+            KeyCode::Char('2'),
+        ];
+        const SIZES: [(u16, u16); 5] = [(130, 50), (100, 30), (80, 24), (64, 14), (40, 6)];
+        let title = |dish: Option<&Dish>| dish.map(Dish::name);
+        for (scene, _) in mock::SCENES {
+            let mut seed: u64 = 7;
+            let mut dice = |sides: usize| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) as usize % sides
+            };
+            let start = || View::new(View::demo(scene).unwrap_or_else(|err| unreachable!("{err}")).status, Mode::Auto);
+            let (mut view, mut size) = (start(), SIZES[0]);
+            for step in 0..250 {
+                if step % 50 == 0 {
+                    view = start();
+                    view.apps = Tool::ALL.into();
+                }
+                let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, size.0, size.1));
+                view.over.moved(dice(size.0.into()) as u16, dice(size.1.into()) as u16);
+                let hits = page::draw(&mut buf, &view);
+                view.sees = hits.iter().any(|(_, hit)| matches!(hit, Hit::Order(_)));
+                let (seen, said) = (title(view.shown()), view.said.clone().unwrap_or_default());
+                let states: Vec<_> = view.all.iter().map(|dish| (dish.name(), dish.state)).collect();
+                let at = format!("{scene} step {step}");
+                let (end, own) = match dice(8) {
+                    0 => {
+                        size = SIZES[dice(SIZES.len())];
+                        (None, true)
+                    }
+                    1 => {
+                        shake(&mut view, &mut dice);
+                        let there = view.all.iter().any(|dish| Some(dish.name()) == seen);
+                        let listed = view.mail().is_some() || view.rows.iter().any(|dish| Some(dish.name()) == seen);
+                        assert!(!(view.touched && there && listed) || title(view.shown()) == seen, "{at}: moved");
+                        (None, true)
+                    }
+                    2 if !hits.is_empty() => {
+                        let hit = hits[dice(hits.len())].1;
+                        (if matches!(hit, Hit::Open(_)) { None } else { view.click(hit) }, false)
+                    }
+                    3 => (view.press(control(['r', 'l', 'a'][dice(3)])), true),
+                    _ => {
+                        let code = CODES[dice(CODES.len())];
+                        (view.press(code.into()), code != KeyCode::Char('2'))
+                    }
+                };
+                assert!(view.cursor <= view.end(), "{at}: the cursor is off the list");
+                assert!(view.name.is_none() || view.chosen().is_some(), "{at}: a name for nobody");
+                let Some(End::Start(on) | End::Login(on) | End::App(on) | End::Stop(on) | End::Name(on, _)) = &end
+                else {
+                    continue;
+                };
+                assert!(!own || Some(on.title()) == seen, "{at}: {seen:?} was chosen, {end:?}");
+                let cooked = states.contains(&(on.title(), State::Cooked)) && matches!(end, Some(End::Start(_)));
+                let warned = said.starts_with(&on.title()) && said.contains("Enter again");
+                assert!(!cooked || warned, "{at}: no warning for {}", on.title());
+                assert!(!matches!(end, Some(End::Stop(_))) || said.contains("Delete again"), "{at}: no warning");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_row_under_the_inbox_only_chooses_it() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.press(KeyCode::Up.into());
+        assert!(view.click(Hit::Row(0)).is_none() && view.mail().is_none());
+        assert!(matches!(view.click(Hit::Row(0)), Some(End::Start(_))));
+    }
+
+    #[test]
+    fn the_first_enter_picks_and_the_second_copies() {
+        let mut view = lab(1);
+        view.press(KeyCode::Enter.into());
+        assert!(view.picked == "home" && !view.copies);
+        view.press(KeyCode::Enter.into());
+        assert!(view.picked == "home" && view.copies);
+    }
+
+    #[test]
+    fn another_tool_starts_at_its_first_row() {
+        let mut view = demo();
+        view.cursor = 3;
+        view.press(KeyCode::Right.into());
+        assert_eq!((view.filter, view.cursor), (Some(Tool::Claude), 0));
+        view.press(KeyCode::Down.into());
+        view.click(Hit::Filter(None));
+        assert_eq!((view.filter, view.cursor), (None, 0));
+    }
+
+    #[test]
+    fn a_hidden_account_stays_hidden_when_its_answer_comes() {
+        let mut view = demo();
+        let account = view.rows[0].account.clone();
+        view.press(KeyCode::Delete.into());
+        view.update(vec![Found::Account(Box::new(account.clone()))]);
+        assert!(view.all.iter().all(|dish| !dish.account.same(&account)));
+    }
+
+    #[test]
+    fn the_line_about_a_login_that_ends_renews_it() {
+        let mut view = View::new(demo().status, Mode::Auto);
+        view.status.accounts.retain(|account| account.title() == "claude work");
+        view.status.accounts[0].login_until = Some(Timestamp::now() + jiff::SignedDuration::from_hours(48));
+        view.update(Vec::new());
+        let at = advice::orders(&view).iter().position(|order| order.renews);
+        let end = at.and_then(|at| view.click(Hit::Order(at)));
+        assert!(matches!(end, Some(End::Login(account)) if account.title() == "claude work"));
+    }
+
+    fn names(view: &View) -> Vec<String> {
+        view.rows.iter().map(Dish::name).collect()
+    }
+
+    fn type_in(view: &mut View, text: &str) {
+        text.chars().for_each(|letter| drop(view.press(KeyCode::Char(letter).into())));
+    }
+
+    #[test]
+    fn leaving_a_search_keeps_the_account_and_the_tab_you_are_on() {
+        for (tab, text) in [(Some(Tool::Colab), "spare"), (Some(Tool::Claude), "side"), (None, "side")] {
+            for leave in [vec![KeyCode::Esc], vec![KeyCode::Backspace; text.len()]] {
+                let mut view = demo();
+                view.click(Hit::Filter(tab));
+                let all = view.rows.len();
+                type_in(&mut view, text);
+                let found = view.chosen().map(Dish::name);
+                assert!(found.is_some() && found != view.all.first().map(Dish::name));
+                leave.iter().for_each(|code| assert!(view.press((*code).into()).is_none()));
+                assert_eq!((view.chosen().map(Dish::name), view.filter, view.rows.len()), (found, tab, all));
+            }
+        }
+    }
+
+    #[test]
+    fn esc_leaves_the_search_then_the_tool_then_cook() {
+        let mut view = demo();
+        view.click(Hit::Filter(Some(Tool::Claude)));
+        view.press(KeyCode::Down.into());
+        type_in(&mut view, "zzz");
+        assert!(view.press(KeyCode::Esc.into()).is_none() && view.filter == Some(Tool::Claude));
+        view.press(KeyCode::Down.into());
+        let on = view.chosen().map(Dish::name);
+        assert!(view.press(KeyCode::Esc.into()).is_none() && view.filter.is_none());
+        assert_eq!(view.chosen().map(Dish::name), on);
+        assert!(matches!(view.press(KeyCode::Esc.into()), Some(End::Quit)));
+    }
+
+    #[test]
+    fn delete_works_on_what_a_search_found() {
+        let mut view = demo();
+        type_in(&mut view, "side");
+        let (found, count) = (view.rows[0].account.clone(), view.all.len());
+        view.press(KeyCode::Delete.into());
+        assert!(view.all.len() == count - 1 && view.all.iter().all(|dish| !dish.account.same(&found)));
+        let mut view = lab(0);
+        type_in(&mut view, "lab");
+        assert!(view.press(KeyCode::Delete.into()).is_none() && view.said.is_some());
+        assert!(matches!(view.press(KeyCode::Delete.into()), Some(End::Stop(_))));
+    }
+
+    #[test]
+    fn backspace_hides_again_after_a_click() {
+        let mut view = demo();
+        let count = view.all.len();
+        type_in(&mut view, "a");
+        view.press(KeyCode::Backspace.into());
+        view.click(Hit::Row(1));
+        view.press(KeyCode::Backspace.into());
+        assert_eq!(view.all.len(), count - 1);
+    }
+
+    #[test]
+    fn an_account_that_comes_back_is_shown_and_asked_and_moves_no_other() {
+        for (from, tool) in [
+            (Some(Tool::Codex), Tool::Claude),
+            (None, Tool::Colab),
+            (Some(Tool::Colab), Tool::Codex),
+            (None, Tool::Agy),
+        ] {
+            let mut view = demo();
+            view.click(Hit::Filter(Some(tool)));
+            let account = view.rows[0].account.clone();
+            view.press(KeyCode::Delete.into());
+            if view.rows.iter().any(|dish| dish.account.same(&account)) {
+                view.status.accounts.iter_mut().filter(|old| old.same(&account)).for_each(|old| old.hidden = true);
+                view.update(Vec::new());
+            }
+            view.click(Hit::Filter(None));
+            view.all.swap(0, 1);
+            view.sift();
+            let before = names(&view);
+            view.click(Hit::Filter(from));
+            view.cursor = view.rows.len();
+            view.press(KeyCode::Enter.into());
+            view.new = Some(New { tool: Some(tool), name: account.name.clone() });
+            view.press(KeyCode::Enter.into());
+            assert!(view.chosen().is_some_and(|dish| dish.account.same(&account)), "{from:?} {tool:?}");
+            assert!(view.asks);
+            view.click(Hit::Filter(None));
+            assert!(names(&view).starts_with(&before), "{from:?} {tool:?} {before:?} {:?}", names(&view));
+        }
+    }
+
+    #[test]
+    fn times_go_on_while_nobody_presses_a_key() {
+        let mut view = demo();
+        view.press(KeyCode::Down.into());
+        let (on, left) = (view.chosen().map(Dish::name), view.rows[1].plate.as_ref().map(|plate| plate.minutes));
+        let gone = jiff::SignedDuration::from_mins(90);
+        view.status.at -= gone;
+        view.status.accounts.iter_mut().for_each(|account| {
+            account.quota.pools.iter_mut().flat_map(|pool| &mut pool.windows).for_each(|all| all.resets_at -= gone);
+            account.quota.banked.iter_mut().filter_map(|bank| bank.expires_at.as_mut()).for_each(|at| *at -= gone);
+        });
+        view.status.news.resets.iter_mut().for_each(|reset| reset.at -= gone);
+        view.tick();
+        let now = view.rows[1].plate.as_ref().map(|plate| plate.minutes);
+        assert_eq!(view.chosen().map(Dish::name), on);
+        assert!(now.zip(left).is_some_and(|(now, left)| (89..=91).contains(&(left - now))), "{left:?} {now:?}");
+        let at = view.status.at;
+        view.tick();
+        assert_eq!(view.status.at, at, "nothing to do within a minute");
     }
 }

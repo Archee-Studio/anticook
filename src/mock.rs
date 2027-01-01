@@ -26,9 +26,6 @@ fn move_to_now(status: &mut Status, shift: SignedDuration) {
     for reset in &mut status.news.resets {
         reset.at += shift;
     }
-    for past in &mut status.news.past {
-        past.last += shift;
-    }
     for run in &mut status.runs {
         run.start += shift;
         run.seen += shift;
