@@ -4,24 +4,7 @@
   "news": {
     "offline": false,
     "resets": [],
-    "odds": [],
-    "past": [
-      {
-        "tool": "claude",
-        "last": "2026-12-09T09:00:00Z",
-        "every_days": 19
-      },
-      {
-        "tool": "codex",
-        "last": "2026-12-24T17:00:00Z",
-        "every_days": 6
-      },
-      {
-        "tool": "agy",
-        "last": "2026-12-21T06:00:00Z",
-        "every_days": 11
-      }
-    ]
+    "odds": []
   },
   "accounts": [
     {

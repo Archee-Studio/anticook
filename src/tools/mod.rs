@@ -1,8 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    env,
-    ffi::OsString,
-    fmt, fs,
+    env, fmt, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,14 +9,18 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::{
     login::walled,
-    quota::{Account, Quota, Tool, WEEK, Window},
-    shell::{Shell, find},
+    quota::{Account, Quota, Tool, WEEK, Window, masked},
+    shell::{Said, Shell, find},
 };
 
 pub(crate) mod agy;
-mod claude;
-mod codex;
+pub mod app;
+pub(crate) mod claude;
+pub(crate) mod codex;
 pub mod colab;
+pub mod manual;
+
+pub use agy::{FORCED, INSIDE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trouble(pub String);
@@ -93,34 +95,19 @@ impl Home {
             find(self.tool.name()).ok_or_else(|| Trouble(format!("{} is not installed", self.tool.name())))?;
         let apart = self.tool == Tool::Agy && self.path.is_some();
         let mut command = if apart && wall { walled(&program)? } else { Command::new(program) };
-        let folder = match self.tool {
-            Tool::Claude => "CLAUDE_CONFIG_DIR",
-            Tool::Codex => "CODEX_HOME",
-            Tool::Agy | Tool::Colab => {
-                if let Some(path) = &self.path {
-                    let mut folder = OsString::from("--gemini_dir=");
-                    folder.push(path);
-                    command.arg(folder).env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-                }
-                return Ok(command);
-            }
-        };
-        match &self.path {
-            Some(path) => command.env(folder, path),
-            None => command.env_remove(folder),
-        };
+        match (self.tool.manual().place, &self.path) {
+            (Some(place), Some(path)) => _ = command.env(place, path),
+            (Some(place), None) => _ = command.env_remove(place),
+            (None, path) => agy::place(&mut command, path.as_deref()),
+        }
         Ok(command)
     }
 
     pub fn start(&self, mode: Mode, rest: &[String]) -> Result<Command, Trouble> {
         let mut command = self.build(false)?;
-        command.args(match (self.tool, mode) {
-            (Tool::Claude, Mode::Auto) => &["--permission-mode", "auto"][..],
-            (Tool::Codex, Mode::Auto) => &["--approve-for-me"],
-            (Tool::Agy, Mode::Auto) => &["--mode", "auto"],
-            (Tool::Codex, Mode::Yolo) => &["--dangerously-bypass-approvals-and-sandbox"],
-            (Tool::Colab, _) => &[],
-            (_, Mode::Yolo) => &["--dangerously-skip-permissions"],
+        command.args(match mode {
+            Mode::Auto => self.tool.manual().auto,
+            Mode::Yolo => self.tool.manual().yolo,
         });
         command.args(rest);
         Ok(command)
@@ -131,7 +118,7 @@ impl Home {
             return colab::login(self);
         }
         let mut command = self.command()?;
-        command.args(if self.tool == Tool::Claude { &["auth", "login"][..] } else { &["login"] });
+        command.args(self.tool.manual().login);
         Ok(command)
     }
 
@@ -159,7 +146,7 @@ pub fn homes(names: &BTreeMap<String, String>) -> Vec<Home> {
     let mut homes = Vec::new();
     for tool in Tool::ALL.into_iter().filter(|tool| find(tool.name()).is_some()) {
         homes.push(Home { tool, name: "main".into(), path: None, known: None });
-        let more = folders(&base, tool.folder(), signs(tool)).into_iter();
+        let more = folders(&base, tool).into_iter();
         homes.extend(more.map(|(name, path)| Home { tool, name, path: Some(path), known: None }));
     }
     label(&mut homes, names);
@@ -167,36 +154,43 @@ pub fn homes(names: &BTreeMap<String, String>) -> Vec<Home> {
 }
 
 fn label(homes: &mut [Home], names: &BTreeMap<String, String>) {
-    let mut taken = HashSet::new();
-    for home in homes {
+    apart(homes);
+    for home in homes.iter_mut() {
         if let Some(name) = names.get(&home.title()) {
             home.name.clone_from(name);
         }
-        while !taken.insert(home.title()) {
-            home.name.push_str("-2");
+    }
+    apart(homes);
+}
+
+fn apart(homes: &mut [Home]) {
+    let all: Vec<String> = homes.iter().map(Home::title).collect();
+    let mut taken = HashSet::new();
+    for home in homes {
+        if !taken.insert(home.title()) {
+            while all.contains(&home.title()) || !taken.insert(home.title()) {
+                home.name.push_str("-2");
+            }
         }
     }
 }
 
-fn signs(tool: Tool) -> &'static [&'static str] {
-    match tool {
-        Tool::Claude => &[".claude.json"],
-        Tool::Codex => &["config.toml", "auth.json"],
-        Tool::Agy => &["antigravity-cli"],
-        Tool::Colab => &["sessions.json"],
-    }
+pub fn there(title: &str, base: &Path) -> bool {
+    let Some((tool, name)) = title.split_once(' ') else { return false };
+    let Some(tool) = Tool::ALL.into_iter().find(|known| known.name() == tool) else { return false };
+    let is = |name: &str| base.join(format!("{}{name}", tool.folder())).exists();
+    name == "main" || is(name) || (name.trim_end_matches("-2") == "main" && is("main"))
 }
 
-fn used(path: &Path) -> bool {
-    path.join("auth.json").exists()
-        || fs::read_to_string(path.join(".claude.json")).is_ok_and(|text| text.contains("\"oauthAccount\""))
+fn used(tool: Tool, path: &Path) -> bool {
+    tool.manual().used.iter().any(|sign| path.join(sign).exists()) || (tool == Tool::Claude && claude::used(path))
 }
 
-fn folders(base: &Path, start: &str, signs: &[&str]) -> Vec<(String, PathBuf)> {
+fn folders(base: &Path, tool: Tool) -> Vec<(String, PathBuf)> {
     let inside = |folder: &Path| fs::read_dir(folder).into_iter().flatten().flatten().map(|file| file.path());
     let mut found: Vec<(String, PathBuf)> = inside(base)
-        .filter_map(|path| Some((path.file_name()?.to_str()?.strip_prefix(start)?.to_owned(), path)))
-        .filter(|(_, path)| signs.iter().any(|sign| path.join(sign).exists()))
+        .filter_map(|path| Some((path.file_name()?.to_str()?.strip_prefix(tool.folder())?.to_owned(), path)))
+        .filter(|(_, path)| tool.is_account(path))
         .collect();
     let shared: HashSet<PathBuf> = found
         .iter()
@@ -207,7 +201,7 @@ fn folders(base: &Path, start: &str, signs: &[&str]) -> Vec<(String, PathBuf)> {
         })
         .collect();
     let shared = |path: &Path| fs::canonicalize(path).is_ok_and(|path| shared.contains(&path));
-    found.retain(|(_, path)| used(path) || !shared(path));
+    found.retain(|(_, path)| used(tool, path) || !shared(path));
     found.sort();
     found
 }
@@ -232,6 +226,16 @@ fn sound(quota: Quota) -> Result<Quota, Trouble> {
     Ok(quota)
 }
 
+fn blame(said: &Said, trouble: Trouble) -> Trouble {
+    match said.err.lines().find(|line| !line.trim().is_empty()) {
+        Some(line) if said.out.trim().is_empty() => {
+            let safe = |word: &str| if word.contains('@') { masked(word, '*') } else { word.to_owned() };
+            Trouble(line.split_whitespace().map(safe).collect::<Vec<_>>().join(" "))
+        }
+        _ => trouble,
+    }
+}
+
 fn title(name: &str) -> String {
     let mut letters = name.split(['_', '-', ' ']).next().unwrap_or_default().chars();
     letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
@@ -239,6 +243,9 @@ fn title(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::ffi::OsString;
+
     use super::*;
 
     fn parse(tool: Tool, answer: &str, now: Timestamp) -> Result<Quota, Trouble> {
@@ -273,6 +280,15 @@ mod tests {
     }
 
     #[test]
+    fn the_quick_claude_answer_says_the_same_as_the_text() {
+        let quick = claude::quick(include_str!("../../answers/claude-2.1.358-get-usage.json"), now());
+        let quota = quick.and_then(sound).unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(quota, read(Tool::Claude, include_str!("../../answers/claude-2.1.358.json")));
+        let odd = |answer: &str| claude::quick(answer, now()).is_err();
+        assert!(odd("") && odd(r#"{"type":"control_response","response":{"subtype":"error","error":"no"}}"#));
+    }
+
+    #[test]
     fn claude_without_quota_is_trouble() {
         let answer = include_str!("../../answers/claude-2.1.358-no-quota.json");
         assert_eq!(parse(Tool::Claude, answer, now()), Err(Trouble("no quota in the answer".into())));
@@ -290,6 +306,21 @@ mod tests {
         assert_eq!(at("Current session: 5% used · resets 2:30pm (UTC)"), Ok("2026-12-31T14:30:00Z".into()));
         assert_eq!(at("Current session: 5% used · resets 1am (UTC)"), Ok("2027-01-01T01:00:00Z".into()));
         assert_eq!(at("Current week: 5% used · resets Jan 3 at 9am (UTC)"), Ok("2027-01-03T09:00:00Z".into()));
+    }
+
+    #[test]
+    fn a_claude_reset_that_just_passed_is_not_a_day_or_a_year_away() {
+        let at = |now: &str, text: &str| {
+            let now = now.parse().unwrap_or_default();
+            let answer = serde_json::json!({ "result": text }).to_string();
+            claude::parse(&answer, now).map(|quota| quota.pools[0].windows[0].resets_at.to_string())
+        };
+        let session = "Current session: 5% used · resets 2pm (UTC)";
+        assert_eq!(at("2026-12-31T14:00:30Z", session), Ok("2026-12-31T14:00:00Z".into()));
+        let week = |when: &str| format!("Current week: 5% used · resets {when} (UTC)");
+        assert_eq!(at("2026-12-31T14:00:30Z", &week("Dec 31 at 2pm")), Ok("2026-12-31T14:00:00Z".into()));
+        assert_eq!(at("2027-01-01T00:00:30Z", &week("Dec 31 at 11:59pm")), Ok("2026-12-31T23:59:00Z".into()));
+        assert_eq!(at("2026-12-31T14:00:30Z", &week("2pm")), Ok("2027-01-01T14:00:00Z".into()));
     }
 
     #[test]
@@ -319,6 +350,11 @@ mod tests {
         };
         assert_eq!(bucket(1.0).map(|quota| quota.pools[0].windows.len()), Ok(1));
         assert!(bucket(0.4).is_err());
+        let week = r#"{"window":"weekly","remaining_fraction":0,"reset_time":"2027-01-02T00:00:00Z"}"#;
+        let off = r#"{"window":"5h","disabled":true,"remaining_fraction":0}"#;
+        let group = format!(r#"{{"name":"Claude and GPT models","buckets":[{week},{off}]}}"#);
+        let empty = parse(Tool::Agy, &format!(r#"{{"command":{{"data":{{"groups":[{group}]}}}}}}"#), now());
+        assert_eq!(empty.map(|quota| quota.pools[0].windows.len()), Ok(1));
     }
 
     #[test]
@@ -343,6 +379,65 @@ mod tests {
         assert!(command.get_args().any(|arg| arg == "--gemini_dir=/x/.gemini-work"));
         assert!(command.get_envs().any(|(name, on)| name == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && on.is_some()));
         assert_eq!(command.get_program() == "/usr/bin/sandbox-exec", cfg!(target_os = "macos"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_is_sent_to_its_own_folder_and_asked_to_renew_nothing() -> std::io::Result<()> {
+        let test = "tools::tests::a_tool_is_sent_to_its_own_folder_and_asked_to_renew_nothing";
+        let codex = r#"head -n 4 > "$HOME/said"; echo '{"id":0,"result":{}}'; echo '{"id":1,"result":{"account":null}}'; echo '{"id":2,"error":{}}'"#;
+        let programs = [("claude", ""), ("codex", codex), ("colab", "touch \"$HOME/asked\"")];
+        let Some(base) = crate::shell::tests::den(test, &programs)? else { return Ok(()) };
+        let home = |tool: Tool, added: bool| Home {
+            tool,
+            name: "x".into(),
+            path: added.then(|| base.join(format!("{}x", tool.folder()))),
+            known: None,
+        };
+        for (tool, folder, words) in
+            [(Tool::Claude, "CLAUDE_CONFIG_DIR", &["auth", "login"][..]), (Tool::Codex, "CODEX_HOME", &["login"])]
+        {
+            for added in [false, true] {
+                let home = home(tool, added);
+                for command in [home.command(), home.login(), home.start(Mode::Auto, &[])] {
+                    let set = (folder.as_ref(), home.path.as_ref().map(|path| path.as_os_str()));
+                    assert!(command.is_ok_and(|command| command.get_envs().any(|known| known == set)), "{folder}");
+                }
+                assert!(home.login().is_ok_and(|command| command.get_args().eq(words.iter().copied())));
+            }
+        }
+        assert!(!home(Tool::Codex, true).read(&Shell::default()).signed_in);
+        let said = fs::read_to_string(base.join("said"))?;
+        assert!(said.contains(r#""refreshToken":false"#) && !said.contains("true"), "{said}");
+        assert!(!home(Tool::Colab, true).read(&Shell::default()).signed_in && !base.join("asked").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cook_started_by_an_added_agy_account_still_finds_the_main_login() -> std::io::Result<()> {
+        let test = "tools::tests::cook_started_by_an_added_agy_account_still_finds_the_main_login";
+        let Some(base) = crate::shell::tests::den(test, &[("agy", "")])? else { return Ok(()) };
+        let home = |path: Option<PathBuf>| Home { tool: Tool::Agy, name: "x".into(), path, known: None };
+        let freed =
+            home(None).command().is_ok_and(|command| command.get_envs().any(|set| set == (FORCED.as_ref(), None)));
+        if env::var_os(FORCED).is_some() {
+            assert_eq!(freed, env::var_os(INSIDE).is_some());
+            return Ok(());
+        }
+        assert!(!freed);
+        let inner = home(Some(base.join(".gemini-work"))).start(Mode::Auto, &[]);
+        let inner: Vec<(OsString, OsString)> = inner
+            .iter()
+            .flat_map(|command| command.get_envs())
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect();
+        assert!(inner.iter().any(|(name, _)| name == INSIDE), "{inner:?}");
+        for set in [inner, vec![(FORCED.into(), "1".into())]] {
+            let said = Command::new(env::current_exe()?).args([test, "--exact", "--nocapture"]).envs(set).output()?;
+            assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+        }
+        Ok(())
     }
 
     #[test]
@@ -376,8 +471,7 @@ mod tests {
         fs::create_dir_all(base.join(".claude-empty"))?;
         std::os::unix::fs::symlink("../.claude-shared/plans", base.join(".claude-work/plans"))?;
         std::os::unix::fs::symlink(base.join(".claude-home/skills"), base.join(".claude-work/skills"))?;
-        let names: Vec<String> =
-            folders(&base, ".claude-", &[".claude.json"]).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<String> = folders(&base, Tool::Claude).into_iter().map(|(name, _)| name).collect();
         fs::remove_dir_all(&base)?;
         assert_eq!(names, ["home", "work"]);
         Ok(())
@@ -396,6 +490,29 @@ mod tests {
         label(&mut homes, &BTreeMap::from([("codex main".into(), "work".into())]));
         let names: HashSet<String> = homes.iter().map(Home::title).collect();
         assert_eq!(names.len(), 3, "{names:?}");
+        let mut homes =
+            [home("main", None), home("main", Some("/x/.codex-main")), home("main-2", Some("/x/.codex-main-2"))];
+        label(&mut homes, &BTreeMap::from([("codex main-2".into(), "client".into())]));
+        assert_eq!(homes.map(|home| home.name), ["main", "main-2-2", "client"]);
+        let mut homes = ["a", "b", "c"].map(|name| home(name, Some("/x")));
+        label(&mut homes, &["a", "b", "c"].map(|name| (format!("codex {name}"), "same".into())).into());
+        assert_eq!(homes.map(|home| home.name), ["same", "same-2", "same-2-2"]);
+    }
+
+    #[test]
+    fn a_name_cook_made_up_for_a_folder_called_main_is_not_forgotten() -> std::io::Result<()> {
+        let base = env::temp_dir().join(format!("cook-there-{}", std::process::id()));
+        fs::create_dir_all(base.join(".codex-main"))?;
+        let known = ["codex main-2", "codex main-2-2", "codex gone-2"].map(|title| there(title, &base));
+        fs::remove_dir_all(base)?;
+        assert_eq!(known, [true, true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_words_of_a_tool_show_no_email() {
+        let said = Said { out: String::new(), err: "no units for chef@example.com today\n".into() };
+        assert_eq!(blame(&said, Trouble("x".into())), Trouble("no units for c**f@ex** today".into()));
     }
 
     #[test]

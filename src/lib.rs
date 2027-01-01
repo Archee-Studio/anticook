@@ -1,4 +1,6 @@
 pub mod burn;
+pub mod checks;
+pub mod daily;
 pub mod doctor;
 pub mod login;
 pub mod mock;
@@ -8,6 +10,7 @@ pub mod reader;
 pub mod report;
 pub mod runs;
 pub mod screen;
+pub mod share;
 pub mod shell;
 pub mod store;
 pub mod tools;

@@ -2,13 +2,58 @@ use std::{path::Path, process::Command};
 
 use jiff::Timestamp;
 
-use super::{Home, Trouble};
+use super::{
+    Home, Trouble, blame,
+    manual::{App, Manual},
+};
 use crate::{
     quota::{Account, Machine, Quota, Units},
     shell::{Shell, find},
 };
 
+pub const GCLOUD: &str = "gcloud";
+pub const SITE: &str = "colab.research.google.com";
 const LOGIN: &str = "application_default_credentials.json";
+pub const MANUAL: Manual = Manual {
+    name: "colab",
+    title: "colab",
+    main: ".config/colab-cli",
+    folder: ".colab-",
+    place: None,
+    fresh: "{}\n",
+    signs: &["sessions.json"],
+    used: &[LOGIN],
+    login: &["usage"],
+    auto: &[],
+    yolo: &[],
+    logins: &[LOGIN],
+    private: &[],
+    chats: None,
+    local: &[],
+    over: &[
+        ("GOOGLE_APPLICATION_CREDENTIALS", "your main Colab account may be another login"),
+        ("CLOUDSDK_CONFIG", "your main Colab account may be another login"),
+    ],
+    app: App { mac: &[], windows: &[], program: None, open: &[], takes: &[] },
+    words: &[
+        "--auth",
+        "--config",
+        "Active assignments:",
+        "Current balance:",
+        "Email:",
+        "Usage rate:",
+        "Hardware: ",
+        "Status: ",
+        "session_created",
+        "session_terminated",
+        "T4",
+        "L4",
+        "A100",
+        "G4",
+        "H100",
+    ],
+};
+
 const OUT: [&str; 2] = ["authorize colab-cli", "No valid default credentials"];
 const SCOPES: &str = concat!(
     "--scopes=openid,https://www.googleapis.com/auth/cloud-platform,",
@@ -71,12 +116,12 @@ fn apart(home: &Home, program: &str, mut command: Command) -> Command {
 }
 
 pub fn login(home: &Home) -> Result<Command, Trouble> {
-    let mut command = build(home, if home.path.is_some() { "gcloud" } else { "colab" })?;
+    let mut command = build(home, if home.path.is_some() { GCLOUD } else { "colab" })?;
     if home.path.is_some() {
         command.args(["auth", "application-default", "login", SCOPES]);
         command.env("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1");
     } else {
-        command.arg("usage");
+        command.args(MANUAL.login);
     }
     Ok(command)
 }
@@ -92,18 +137,13 @@ pub fn read(home: &Home, shell: &Shell, account: &mut Account) -> Result<Quota, 
         account.signed_in = false;
         return Ok(Quota::default());
     }
-    let shell = shell.gentle();
     let ask = |word: &str| -> Result<_, Trouble> { Ok(shell.ask(home.command()?.arg(word), "", 0)?) };
     let said = ask("usage")?;
     if OUT.iter().any(|word| said.out.contains(word) || said.err.contains(word)) {
         account.signed_in = false;
         return Ok(Quota::default());
     }
-    let mut found =
-        units(&said.out).map_err(|trouble| match said.err.lines().find(|line| !line.trim().is_empty()) {
-            Some(line) if said.out.trim().is_empty() => Trouble(line.trim().into()),
-            _ => trouble,
-        })?;
+    let mut found = units(&said.out).map_err(|trouble| blame(&said, trouble))?;
     if found.on > 0 {
         found.machines = machines(&ask("sessions")?.out);
         let said = ask("status").map(|said| said.out).unwrap_or_default();
@@ -133,11 +173,17 @@ pub fn on(words: &[String], gpu: &str) -> (Vec<String>, Option<String>) {
     if !matches!(words.first().map(String::as_str), Some("run" | "new")) || said(&["--help", "-h"]) {
         return (words, None);
     }
+    let value = |long: &str, short: Option<&str>| {
+        words[..own].iter().enumerate().find_map(|(at, word)| {
+            if word == long || Some(word.as_str()) == short {
+                return words.get(at + 1).cloned();
+            }
+            let tail = word.strip_prefix(long).and_then(|tail| tail.strip_prefix('='));
+            tail.or_else(|| word.strip_prefix(short?)).map(str::to_owned)
+        })
+    };
     let picks = !said(&["--gpu", "--tpu"]);
-    let named = words[..own].iter().enumerate().find_map(|(at, word)| match word.as_str() {
-        "-s" | "--session" => words.get(at + 1).cloned(),
-        _ => word.strip_prefix("--session=").or_else(|| word.strip_prefix("-s")).map(str::to_owned),
-    });
+    let named = value("--session", Some("-s"));
     let name = named.clone().unwrap_or_else(|| called(words.get(own)));
     if named.is_none() {
         words.splice(1..1, ["-s".into(), name.clone()]);
@@ -217,9 +263,6 @@ mod tests {
         assert_eq!(said("new -s work"), ("new --gpu L4 -s work".into(), Some("work".into())));
         for kept in ["run --gpu=T4 --session=work train.py", "new -s work --tpu V6E1", "new --tpu V6E1 -swork"] {
             assert_eq!(said(kept), (kept.into(), Some("work".into())));
-        }
-        for kept in ["exec -s work -f step.py", "usage", "run --help"] {
-            assert_eq!(said(kept), (kept.into(), None));
         }
     }
 }

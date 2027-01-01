@@ -38,7 +38,8 @@ cook colab stop -s work
 
 ## Rules
 
-- Leave `--gpu` out. Name one only when the person asked for it; an A100 burns units many times faster than a T4.
+- Leave `--gpu` out to use the GPU the person picked. When the job doesn't fit on it, add `--gpu` with the smallest one that does (T4, L4, A100, G4, H100) and say why. Write the name exactly: an older Colab CLI rents an A100 for a name it doesn't know. It counts for that one command. An A100 burns units many times faster than a T4.
 - A machine costs units until it is stopped. End with `cook colab sessions`, and stop what you started and nothing else.
+- Never use `cook colab ssh` on an account without paid units: Colab forbids SSH shells there and may end the machine. Use `run` or `exec`.
 - When the units are gone or Google refuses a machine, stop and tell the person. Never change the account to get more: Colab forbids that.
 - When it asks for a login, stop and tell the person to open `cook`.

@@ -9,26 +9,31 @@ const allowed = new Set([
 ]);
 const problems: string[] = [];
 
-const listed = Bun.spawnSync(["git", "ls-files", "--cached", "--others", "--exclude-standard"], { cwd: root });
+const listed = Bun.spawnSync(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root });
 if (listed.exitCode !== 0) throw new Error(listed.stderr.toString());
-const files = listed.stdout.toString().trim().split("\n").filter((path) => existsSync(join(root, path)));
+const files = listed.stdout.toString().split("\0").filter((path) => path && existsSync(join(root, path)));
 
 for (const name of new Set(files.map((path) => path.split("/")[0] ?? path))) {
   if (!allowed.has(name)) problems.push(`${name} does not belong at the root`);
 }
 
-for (const path of files.filter((name) => /\.(gif|jpe?g|webp|mp4)$/i.test(name))) problems.push(`${path} is a picture; this repository has none`);
+const picture = ".github/assets/cook.png";
+for (const path of files.filter((name) => /\.(png|gif|jpe?g|webp|mp4)$/i.test(name) && name !== picture)) {
+  problems.push(`${path} is a picture; the only one here is ${picture}`);
+}
 
 const version = read("VERSION").trim();
 const crate = read("Cargo.toml").match(/^version = "(.+)"$/m)?.[1];
 if (crate !== version) problems.push(`Cargo.toml says ${crate}, but VERSION says ${version}`);
+const locked = read("Cargo.lock").match(/^name = "anticook"\r?\nversion = "(.+)"\r?$/m)?.[1];
+if (locked !== version) problems.push(`Cargo.lock says ${locked}, but VERSION says ${version}`);
 
 for (const path of files.filter((name) => /\.(rs|toml|ts)$/.test(name))) {
   const mark = path.endsWith(".toml") ? /^\s*#/m : /^\s*(\/\/|\/\*)/m;
   if (mark.test(read(path))) problems.push(`${path} has a comment; put the reason in docs`);
 }
 
-for (const path of files.filter((name) => name.startsWith("mock/"))) {
+for (const path of files.filter((name) => /^(answers|mock(?!\/look))\//.test(name))) {
   for (const [address] of read(path).matchAll(/[\w.+-]+@[\w.-]+/g)) {
     if (!address.endsWith("@example.com")) problems.push(`${path} has ${address}; made-up accounts use example.com`);
   }

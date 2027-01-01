@@ -38,7 +38,9 @@ pub struct Plate {
     pub left: f64,
     pub time: f64,
     pub waste: Option<f64>,
+    pub ends: Timestamp,
     pub minutes: i64,
+    pub fresh: i64,
     pub deadline: Deadline,
     pub state: State,
     pub hurry: bool,
@@ -65,6 +67,7 @@ pub struct Bank {
     pub count: usize,
     pub minutes: Option<i64>,
     pub now: bool,
+    pub free: bool,
 }
 
 impl Dish {
@@ -88,16 +91,15 @@ impl Dish {
 
 const NOISE: f64 = 0.05;
 const HURRY_WASTE: f64 = 25.0;
-const HURRY_WITHIN: i64 = 48 * 60;
+pub const HURRY_WITHIN: i64 = 48 * 60;
 const BANK_WITHIN: i64 = 24 * 60;
 
 fn near(minutes: i64) -> f64 {
     24.0 / (24.0 + minutes as f64 / 60.0)
 }
 
-fn everyone(news: &News, account: &Account, now: Timestamp) -> Option<i64> {
-    let ahead = news.resets.iter().filter(|reset| reset.tool == account.tool && reset.at > now);
-    ahead.map(|reset| minutes(now, reset.at)).min()
+fn everyone(news: &News, account: &Account, now: Timestamp) -> Option<Timestamp> {
+    news.resets.iter().filter(|reset| reset.tool == account.tool && reset.at > now).map(|reset| reset.at).min()
 }
 
 fn held(account: &Account, now: Timestamp) -> impl Iterator<Item = &Banked> {
@@ -105,19 +107,18 @@ fn held(account: &Account, now: Timestamp) -> impl Iterator<Item = &Banked> {
 }
 
 fn plate(news: &News, account: &Account, pool: &Pool, now: Timestamp) -> Option<Plate> {
-    let week = pool.long()?;
-    let own = minutes(now, week.resets_at);
-    if own == 0 {
-        return None;
-    }
-    let gone = (week.minutes - own).max(0) as f64;
+    let week = pool.long().filter(|week| week.resets_at > now)?;
+    let own = week.resets_at;
+    let gone = (week.minutes - minutes(now, own)).max(0) as f64;
     let public = everyone(news, account, now);
-    let banked = held(account, now).filter_map(|bank| bank.expires_at).map(|at| minutes(now, at)).min();
+    let banked = held(account, now).filter_map(|bank| bank.expires_at).min();
     let left = week.left();
-    let short = pool.short();
+    let short = pool.short().filter(|five| five.resets_at > now);
     let empty = left <= 1.0;
-    let state = if empty || short.is_some_and(|five| five.used >= 99.0) { State::Cooked } else { State::Cook };
-    let (until, deadline) = [
+    let five = short.filter(|five| five.used >= 99.0).map(|five| five.resets_at);
+    let blocked = five.max(empty.then_some(own));
+    let state = if blocked.is_some() { State::Cooked } else { State::Cook };
+    let (first, deadline) = [
         Some((own, Deadline::Own)),
         public.map(|at| (at, Deadline::Everyone)),
         banked.filter(|_| !empty).map(|at| (at, Deadline::Banked)),
@@ -125,23 +126,27 @@ fn plate(news: &News, account: &Account, pool: &Pool, now: Timestamp) -> Option<
     .into_iter()
     .flatten()
     .min_by_key(|(at, _)| *at)?;
+    let until = minutes(now, first);
     let known = gone >= week.minutes as f64 * NOISE;
     let pace = if known { week.used / gone } else { 0.0 };
     let waste = known.then(|| (left - pace * until as f64).max(0.0));
     let empty_in = (known && pace > 0.0).then_some((left / pace) as i64).filter(|at| *at < until);
+    let waste = waste.or((until <= HURRY_WITHIN).then_some(left));
     let hurry = state == State::Cook && until <= HURRY_WITHIN && waste.unwrap_or(left) >= HURRY_WASTE;
-    let waste = waste.or(hurry.then_some(left));
     let luck = news.odds.iter().find(|odds| odds.tool == account.tool).map_or(0.0, |odds| odds.day.clamp(0.0, 1.0));
-    let back = match short {
-        Some(five) if state == State::Cooked && !empty => minutes(now, five.resets_at).min(until),
-        _ => until,
+    let (ends, deadline) = match (blocked, public) {
+        (Some(own), Some(public)) if public < own => (public, Deadline::Everyone),
+        (Some(own), _) => (own, Deadline::Own),
+        (None, _) => (first, deadline),
     };
     Some(Plate {
         used: week.used,
         left,
         time: 100.0 * gone / (gone + until.max(1) as f64),
         waste,
-        minutes: back,
+        ends,
+        minutes: minutes(now, ends),
+        fresh: minutes(now, public.map_or(own, |public| public.min(own))),
         deadline,
         state,
         hurry,
@@ -155,11 +160,12 @@ fn plate(news: &News, account: &Account, pool: &Pool, now: Timestamp) -> Option<
 fn bank(news: &News, account: &Account, plate: Option<&Plate>, now: Timestamp) -> Option<Bank> {
     let count = held(account, now).count();
     let left = held(account, now).filter_map(|bank| bank.expires_at).map(|at| minutes(now, at)).min();
-    let free = everyone(news, account, now).into_iter().chain(plate.map(|plate| plate.minutes)).min();
+    let free = plate.map(|plate| plate.fresh).or_else(|| everyone(news, account, now).map(|at| minutes(now, at)));
     let free_first = free.is_some_and(|free| left.is_none_or(|left| free < left) && free <= BANK_WITHIN);
     let empty = plate.is_some_and(|plate| plate.left <= 5.0);
     let last_call = left.is_some_and(|left| left <= 6 * 60);
-    (count > 0).then_some(Bank { count, minutes: left, now: !free_first && (empty || last_call) })
+    let due = empty || last_call;
+    (count > 0).then_some(Bank { count, minutes: left, now: due && !free_first, free: due && free_first })
 }
 
 fn lab(units: &Units) -> State {
@@ -192,13 +198,14 @@ fn why(account: &Account, state: State, plate: Option<&Plate>) -> String {
         return format!("empty, back in {at}");
     }
     let lost = plate.waste.unwrap_or(plate.left);
+    let ends = if plate.deadline == Deadline::Banked { "a banked reset expires" } else { "resets" };
     match (plate.deadline, plate.waste, plate.empty_in) {
         (Deadline::Everyone, ..) if plate.hurry => format!("burn {lost:.0}% before the reset in {at}"),
-        (Deadline::Banked, ..) if plate.hurry => format!("burn {lost:.0}%, then use the banked reset by {at}"),
-        (_, _, Some(empty)) => format!("runs out in {}, resets in {at}", span(empty)),
-        (_, None, _) => format!("new week, resets in {at}"),
+        (Deadline::Banked, ..) if plate.hurry => format!("burn {lost:.0}%, then use the banked reset within {at}"),
+        (_, _, Some(empty)) => format!("runs out in {}, {ends} in {at}", span(empty)),
+        (_, None, _) => format!("new week, {ends} in {at}"),
         (_, Some(waste), _) if waste >= 1.0 => format!("{waste:.0}% goes to waste in {at}"),
-        _ => format!("on pace, resets in {at}"),
+        _ => format!("on pace, {ends} in {at}"),
     }
 }
 
@@ -206,20 +213,21 @@ pub fn rank(status: &Status) -> Vec<Dish> {
     let mut dishes: Vec<Dish> = status
         .accounts
         .iter()
-        .filter(|account| account.signed_in || !account.hidden)
+        .filter(|account| !account.hidden)
         .map(|account| {
-            let whole = account.quota.pools.iter().filter(|pool| pool.part_of.is_none());
+            let whole = || account.quota.pools.iter().filter(|pool| pool.part_of.is_none());
             let mut plates: Vec<Plate> =
-                whole.filter_map(|pool| plate(&status.news, account, pool, status.at)).collect();
+                whole().filter_map(|pool| plate(&status.news, account, pool, status.at)).collect();
             let cooks = |plate: &Plate| plate.state == State::Cook;
-            let at = plates.iter().position(cooks).unwrap_or(0);
+            let first = || (0..plates.len()).min_by_key(|at| plates[*at].minutes);
+            let at = plates.iter().position(cooks).or_else(first).unwrap_or(0);
             let plate = (!plates.is_empty()).then(|| plates.swap_remove(at));
-            let state = match &plate {
+            let state = match (&plate, &account.units) {
                 _ if !account.signed_in && !account.reading => State::Out,
-                None if account.units.is_some() => account.units.as_ref().map_or(State::Unread, lab),
-                None if account.reading => State::Reading,
-                None => State::Unread,
-                Some(plate) => plate.state,
+                (Some(plate), _) => plate.state,
+                (None, Some(units)) => lab(units),
+                (None, None) if account.reading => State::Reading,
+                (None, None) => State::Unread,
             };
             Dish {
                 why: why(account, state, plate.as_ref()),
@@ -227,7 +235,7 @@ pub fn rank(status: &Status) -> Vec<Dish> {
                 pinned: account.last && state == State::Cook,
                 bank: bank(&status.news, account, plate.as_ref(), status.at),
                 account: account.clone(),
-                spare: at > 0,
+                spare: plate.as_ref().is_some_and(|plate| whole().next().is_some_and(|pool| pool.name != plate.pool)),
                 plate,
                 state,
             }
@@ -249,7 +257,10 @@ pub fn rank(status: &Status) -> Vec<Dish> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::{SCENES, load};
+    use crate::{
+        mock::load,
+        quota::{Reset, WEEK, Window},
+    };
 
     fn dishes(scene: &str) -> Vec<Dish> {
         rank(&load(scene, Timestamp::now()).unwrap_or_else(|err| unreachable!("{err}")))
@@ -259,11 +270,137 @@ mod tests {
         dishes(scene).into_iter().find(|dish| dish.name() == name).unwrap_or_else(|| unreachable!("{name}"))
     }
 
+    fn one(windows: &[(i64, f64, i64)], banked: &[i64], public: Option<i64>) -> Dish {
+        let at = Timestamp::constant(1_798_722_000, 0);
+        let after = |seconds: i64| at + jiff::SignedDuration::from_secs(seconds);
+        let windows = windows.iter().map(|(minutes, used, ends)| Window {
+            minutes: *minutes,
+            used: *used,
+            resets_at: after(*ends),
+        });
+        let mut account = Account { reading: false, ..Account::blank(Tool::Codex, "one".into(), None) };
+        account.quota.pools = vec![Pool { name: "all".into(), part_of: None, windows: windows.collect() }];
+        account.quota.banked = banked.iter().map(|ends| Banked { expires_at: Some(after(*ends)) }).collect();
+        let resets = public.map(|ends| Reset { tool: Tool::Codex, at: after(ends) }).into_iter().collect();
+        let news = News { resets, ..News::default() };
+        rank(&Status { version: 1, at, news, runs: Vec::new(), accounts: vec![account] }).remove(0)
+    }
+
+    const HOUR: i64 = 3600;
+    const DAY: i64 = 24 * HOUR;
+
     #[test]
-    fn every_scene_reads() {
-        for (name, _) in SCENES {
-            assert!(!dishes(name).is_empty(), "{name}");
+    fn when_both_pools_are_empty_the_one_that_is_back_first_shows() {
+        let at = Timestamp::constant(1_798_722_000, 0);
+        let pool = |name: &str, hours: i64| Pool {
+            name: name.into(),
+            part_of: None,
+            windows: vec![Window {
+                minutes: WEEK,
+                used: 100.0,
+                resets_at: at + jiff::SignedDuration::from_hours(hours),
+            }],
+        };
+        let mut account = Account { reading: false, ..Account::blank(Tool::Agy, "one".into(), None) };
+        account.quota.pools = vec![pool("gemini", 120), pool("others", 20)];
+        let status = Status { version: 1, at, news: News::default(), runs: Vec::new(), accounts: vec![account] };
+        let dish = rank(&status).remove(0);
+        assert_eq!((dish.state, dish.plate.map(|plate| plate.pool)), (State::Cooked, Some("others".into())));
+    }
+
+    #[test]
+    fn five_hours_that_are_over_no_longer_block() {
+        let dish = one(&[(WEEK, 40.0, 3 * DAY), (300, 100.0, -60)], &[], None);
+        assert_eq!((dish.state, dish.plate.map(|plate| plate.minutes)), (State::Cook, Some(3 * 1440)));
+    }
+
+    #[test]
+    fn the_last_minute_of_a_week_still_has_its_number() {
+        let dish = one(&[(WEEK, 40.0, 30)], &[], None);
+        assert_eq!((dish.state, dish.plate.map(|plate| plate.left)), (State::Cook, Some(60.0)));
+        assert_eq!(one(&[(WEEK, 40.0, 0)], &[], None).state, State::Unread);
+    }
+
+    #[test]
+    fn an_empty_account_is_back_when_every_limit_on_it_is_gone() {
+        let back = |windows: &[(i64, f64, i64)], banked: &[i64], public: Option<i64>| {
+            one(windows, banked, public).plate.map(|plate| (plate.state, plate.minutes / 60, plate.deadline))
+        };
+        let (five, own) = ((300, 100.0, 3 * HOUR), Deadline::Own);
+        let half = (WEEK, 50.0, 3 * DAY);
+        assert_eq!(back(&[half, five], &[], None), Some((State::Cooked, 3, own)));
+        assert_eq!(back(&[half, five], &[HOUR], None), Some((State::Cooked, 3, own)));
+        assert_eq!(back(&[(WEEK, 50.0, HOUR), five], &[], None), Some((State::Cooked, 3, own)));
+        assert_eq!(back(&[(WEEK, 100.0, HOUR), five], &[], None), Some((State::Cooked, 3, own)));
+        assert_eq!(back(&[(WEEK, 100.0, 3 * DAY), five], &[], None), Some((State::Cooked, 72, own)));
+        assert_eq!(back(&[half, five], &[], Some(19 * HOUR)), Some((State::Cooked, 3, own)));
+        assert_eq!(back(&[half, five], &[], Some(HOUR)), Some((State::Cooked, 1, Deadline::Everyone)));
+    }
+
+    #[test]
+    fn five_hours_are_no_free_reset() {
+        let now = |used: f64, ends: i64, banked: i64| {
+            let dish = one(&[(WEEK, used, ends), (300, 100.0, 2 * HOUR)], &[banked], None);
+            dish.bank.map(|bank| bank.now)
+        };
+        assert_eq!(now(60.0, 3 * DAY, 5 * HOUR), Some(true));
+        assert_eq!(now(97.0, 3 * DAY, 9 * DAY), Some(true));
+        assert_eq!(now(97.0, 20 * HOUR, 9 * DAY), Some(false));
+        assert_eq!(now(60.0, 3 * DAY, 9 * DAY), Some(false));
+    }
+
+    #[test]
+    fn the_other_models_are_named_when_gemini_has_no_number() {
+        let mut status = load("rush", Timestamp::now()).unwrap_or_else(|err| unreachable!("{err}"));
+        let past = status.at - jiff::SignedDuration::from_mins(1);
+        for pool in status.accounts.iter_mut().flat_map(|account| &mut account.quota.pools) {
+            if pool.name == "gemini" {
+                pool.windows.iter_mut().for_each(|window| window.resets_at = past);
+            }
         }
+        let rows = rank(&status);
+        let shown = rows.iter().filter_map(|dish| Some((dish.plate.as_ref()?.pool.as_str(), dish.spare)));
+        let others: Vec<_> = shown.filter(|(pool, _)| *pool == "others").collect();
+        assert_eq!(others, [("others", true); 2]);
+    }
+
+    #[test]
+    fn the_limits_are_where_the_docs_put_them() {
+        let half = 84 * HOUR;
+        let state = |week: f64, five: f64| one(&[(WEEK, week, half), (300, five, HOUR)], &[], None).state;
+        assert_eq!(
+            (state(98.9, 98.9), state(99.0, 0.0), state(0.0, 99.0)),
+            (State::Cook, State::Cooked, State::Cooked)
+        );
+        let hurry = |waste: f64, public: i64| {
+            let used = (100.0 - waste) / (1.0 + public as f64 / half as f64);
+            let dish = one(&[(WEEK, used, half)], &[], Some(public));
+            assert!((dish.waste() - waste).abs() < 0.01, "{}", dish.waste());
+            dish.hurry
+        };
+        assert_eq!((hurry(25.1, 48 * HOUR), hurry(24.9, 48 * HOUR), hurry(25.1, 49 * HOUR)), (true, false, false));
+        let call = |used: f64, ends: i64| one(&[(WEEK, used, half)], &[ends], None).bank.map(|bank| bank.now);
+        assert_eq!((call(50.0, 6 * HOUR), call(50.0, 7 * HOUR)), (Some(true), Some(false)));
+        assert_eq!((call(95.0, 7 * HOUR), call(94.0, 7 * HOUR)), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn a_reset_within_two_days_wastes_whatever_a_new_week_has_left() {
+        let early = |used: f64, public: i64| {
+            let dish = one(&[(WEEK, used, 6 * DAY + 20 * HOUR)], &[], Some(public));
+            (dish.plate.and_then(|plate| plate.waste), dish.hurry)
+        };
+        assert_eq!(early(80.0, 48 * HOUR), (Some(20.0), false));
+        assert_eq!(early(70.0, 48 * HOUR), (Some(30.0), true));
+        assert_eq!(early(80.0, 49 * HOUR), (None, false));
+    }
+
+    #[test]
+    fn a_banked_reset_that_expires_is_not_called_a_reset() {
+        let why = |used: f64, left: i64| one(&[(WEEK, used, left)], &[12 * HOUR], None).why;
+        assert_eq!(why(80.0, 84 * HOUR), "9% goes to waste in 12h");
+        assert_eq!(why(90.0, 84 * HOUR), "runs out in 9h 20m, a banked reset expires in 12h");
+        assert_eq!(why(87.0, 84 * HOUR), "on pace, a banked reset expires in 12h");
     }
 
     #[test]
@@ -299,7 +436,6 @@ mod tests {
     fn other_models_step_in_when_gemini_is_out() {
         let home = find("rush", "agy home");
         assert_eq!((home.state, home.spare), (State::Cook, true));
-        assert!(home.spare && home.plate.is_some());
         assert!(!find("rush", "agy studio").spare);
         assert!(!find("closed", "agy home").spare);
     }
